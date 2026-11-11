@@ -1,7 +1,43 @@
 import numpy as np
 import os
-from corgidrp import mocks, astrom
+import astropy.units as u
+import astropy.wcs as wcs
+import pytest
+from astropy.coordinates import SkyCoord
+from corgidrp import data, mocks, astrom
 from corgidrp.l2b_to_l3 import create_wcs
+
+LMC_TARGET = (80.553428801, -69.514096821)
+# 0-based pixels at which a WCS is compared with the truth: the center and four points 300 px away
+TEST_PIXELS = np.array([[511., 511.], [211., 211.], [811., 211.], [211., 811.], [811., 811.]])
+
+
+def cd_matrix(platescale, northangle):
+    """CD matrix [deg/pixel] in the convention of corgidrp (north angle in deg, plate scale in mas/pixel)."""
+    vert_ang = np.radians(northangle)
+    pc = np.array([[-np.cos(vert_ang), np.sin(vert_ang)], [np.sin(vert_ang), np.cos(vert_ang)]])
+    return pc * (platescale * 0.001) / 3600.
+
+
+def tan_wcs(cdmatrix, crpix, crval):
+    """TAN WCS with a 1-based reference pixel."""
+    w = wcs.WCS(naxis=2)
+    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    w.wcs.cd = cdmatrix
+    w.wcs.crpix = crpix
+    w.wcs.crval = crval
+    return w
+
+
+def true_wcs(target, platescale, northangle, boresight_pix):
+    """WCS of a frame whose commanded pointing lands boresight_pix [pixel] away from the detector center (1-based 512)."""
+    return tan_wcs(cd_matrix(platescale, northangle), np.array([512., 512.]) - boresight_pix, target)
+
+
+def max_separation_mas(header, reference_wcs):
+    """Largest sky separation [mas] between the WCS in a header and a reference WCS over TEST_PIXELS."""
+    header_wcs = wcs.WCS(header)
+    return np.max(header_wcs.pixel_to_world(*TEST_PIXELS.T).separation(reference_wcs.pixel_to_world(*TEST_PIXELS.T)).to_value(u.mas))
 
 def test_create_wcs():
     """
@@ -54,8 +90,6 @@ def test_create_wcs():
         #expected['CDELT1'] = (platescale * 0.001) / 3600  ## converting to degrees
         #expected['CDELT2'] = (platescale * 0.001) / 3600
 
-        expected['CRVAL1'] = target_ra - ra_offset      # the corrected target pointing based on astrom_cal
-        expected['CRVAL2'] = target_dec - dec_offset
         expected['NORTHANG'] = northangle - roll_offset_deg
         
         # gather the wcs values from the updated dataset
@@ -65,5 +99,81 @@ def test_create_wcs():
 
         # compare the expected dictionary to the updated dateset output
         assert wcs.items() == expected.items()
+
+        # at the roll of the calibration the detector center (1-based pixel 512) lies at the commanded pointing
+        # moved by the stored on-sky offset, and CRVAL is the sky position of CRPIX
+        center = SkyCoord(target_ra, target_dec, unit='deg').spherical_offsets_by(ra_offset * u.deg, dec_offset * u.deg)
+        expected_wcs = tan_wcs(matrix, [512., 512.], [center.ra.deg, center.dec.deg])
+        assert max_separation_mas(updated_frame.ext_hdr, expected_wcs) < 0.1
+
+
+def make_frames(targets, pa_apers):
+    """L2b frames with only the header keywords create_wcs reads."""
+    frames = []
+    for (ra, dec), pa_aper in zip(targets, pa_apers):
+        prihdr, exthdr, _, _, _ = mocks.create_default_L2b_headers()
+        prihdr['RA'], prihdr['DEC'], prihdr['PA_APER'] = ra, dec, pa_aper
+        frames.append(data.Image(np.zeros((1024, 1024)), pri_hdr=prihdr, ext_hdr=exthdr))
+    return data.Dataset(frames)
+
+
+def test_create_wcs_boresight_offset_follows_roll_and_declination():
+    """
+    The boresight offset is a misalignment fixed to the instrument. An AstrometricCalibration measured at one roll
+    and declination must give the right WCS for frames at another roll and at another declination.
+    """
+    platescale, northangle, pa_aper_cal = 21.8, 20., 0.
+    boresight_pix = np.array([15., -8.])  # where the commanded pointing lands, relative to the detector center
+    # avg_offset as compute_boresight defines it: on-sky offset from the commanded pointing to the detector center
+    cal_truth = true_wcs(LMC_TARGET, platescale, northangle, boresight_pix)
+    ra_offset, dec_offset = SkyCoord(*LMC_TARGET, unit='deg').spherical_offsets_to(cal_truth.pixel_to_world(511., 511.))
+
+    center = cal_truth.pixel_to_world(511., 511.)
+    cal_frames = make_frames([LMC_TARGET], [pa_aper_cal])
+    cal_vector = np.zeros(39)
+    cal_vector[:6] = [center.ra.deg, center.dec.deg, platescale, northangle, ra_offset.deg, dec_offset.deg]
+    astrom_cal = data.AstrometricCalibration(cal_vector, pri_hdr=cal_frames[0].pri_hdr, ext_hdr=cal_frames[0].ext_hdr,
+                                             input_dataset=cal_frames)
+
+    cases = [(LMC_TARGET, 0.), (LMC_TARGET, 30.), (LMC_TARGET, -95.), ((210.3, 31.7), 0.), ((210.3, 31.7), 30.)]
+    science = make_frames([c[0] for c in cases], [pa_aper_cal + c[1] for c in cases])
+    updated = create_wcs(science, astrom_cal)
+    for (target, roll), frame in zip(cases, updated):
+        truth = true_wcs(target, platescale, northangle + roll, boresight_pix)
+        # 0.1 mas allows for CRVAL being given at CRPIX (1-based 511) rather than at the tangent point of the truth
+        assert max_separation_mas(frame.ext_hdr, truth) < 0.1, (target, roll)
+
+
+@pytest.mark.parametrize("roll", [0., 30.])
+def test_create_wcs_recovers_injected_pointing_offset(roll):
+    """
+    End to end: a pointing offset injected into the mock is measured by boresight_calibration, and create_wcs then
+    reproduces the WCS the stars were placed with, also for a frame at a different roll.
+    """
+    field_path = astrom.default_field_path
+    platescale, northangle = 21.8, 20.
+    boresight_pix = np.array([15., -8.])
+
+    def injected_offset(rotation):
+        # the mock adds its offset to the commanded RA/DEC as a coordinate difference
+        center = true_wcs(LMC_TARGET, platescale, rotation, boresight_pix).pixel_to_world(511., 511.)
+        return (center.ra.deg - LMC_TARGET[0], center.dec.deg - LMC_TARGET[1])
+
+    cal_dataset = mocks.create_astrom_data(field_path, platescale=platescale, rotation=northangle,
+                                           offset=injected_offset(northangle), add_gauss_noise=False, vignette_radius=None)
+    astrom_cal = astrom.boresight_calibration(cal_dataset, field_path, find_threshold=25, find_distortion=False)
+
+    science = mocks.create_astrom_data(field_path, platescale=platescale, rotation=northangle + roll,
+                                       offset=injected_offset(northangle + roll), add_gauss_noise=False, vignette_radius=None)
+    for frame in science:
+        frame.pri_hdr['PA_APER'] = astrom_cal.pri_hdr['PA_APER'] + roll
+    updated = create_wcs(science, astrom_cal)
+    truth = true_wcs(LMC_TARGET, platescale, northangle + roll, boresight_pix)
+    assert max_separation_mas(updated[0].ext_hdr, truth) < 2.
+
+
 if __name__ == "__main__":
     test_create_wcs()
+    test_create_wcs_boresight_offset_follows_roll_and_declination()
+    test_create_wcs_recovers_injected_pointing_offset(0.)
+    test_create_wcs_recovers_injected_pointing_offset(30.)
