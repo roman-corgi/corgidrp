@@ -18,6 +18,10 @@
             "name" : "calibrate_darks",
             "calibs" : {
                 "DetectorParams" : "AUTOMATIC"
+            },
+            "keywords" : {
+                "CR_threshold_check" : false,
+                "weighting" : false
             }
         },
         {

@@ -345,7 +345,7 @@ def build_trad_dark(dataset, detector_params, detector_regions=None, full_frame=
 class CalDarksLSQException(Exception):
     """Exception class for calibrate_darks_lsq."""
 
-def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regions=None, fpn_fid=4.9, cic_fid=0.0088, dc_fid=0.001, num_stds=4, CR_threshold_check=True):
+def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regions=None, fpn_fid=4.9, cic_fid=0.0088, dc_fid=0.001, num_stds=4, CR_threshold_check=False):#XXX
     """The input dataset represents a collection of frame stacks of the
     (in e- units), where the stacks are for various
     EM gain values and exposure times.  Stacks with fewer frames than other
@@ -532,9 +532,9 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
     if detector_regions is None:
             detector_regions = detector_areas
     if dataset[0].data is None:
-        datasets, _ = dataset.split_dataset(exthdr_keywords=['EXPTIME', 'EMGAIN_C', 'KGAINPAR'])
+        datasets, vals = dataset.split_dataset(exthdr_keywords=['EXPTIME', 'EMGAIN_C', 'KGAINPAR'])
     else:
-        datasets, _ = dataset.copy().split_dataset(exthdr_keywords=['EXPTIME', 'EMGAIN_C', 'KGAINPAR'])
+        datasets, vals = dataset.copy().split_dataset(exthdr_keywords=['EXPTIME', 'EMGAIN_C', 'KGAINPAR'])
     if len(datasets) <= 3:
         raise CalDarksLSQException('Number of sub-stacks in datasets must '
                 'be more than 3 for proper curve fit.')
@@ -580,6 +580,8 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
             else: # use commanded gain otherwise
                 emgain = datasets[i].frames[0].ext_hdr['EMGAIN_C']
 
+        emgain = datasets[i].frames[0].ext_hdr['EMGAIN_C'] #XXX Should average EMGAIN_* values over each dataset
+
         if CR_threshold_check:
             # check to see if certain frames should be rejected in calibration: Is the cosmic ray threshold low enough to truncate the distribution variates in the frame stacks?  If so, reject.
             # We don't just check the mean and variance of each mean frame to save processing time (avoids mean_combine) and also b/c the mean will be skewed by cosmic rays;
@@ -599,7 +601,7 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
                 ind = clean_hist_str.find('Cosmic ray threshold of ')
                 end_ind = clean_hist_str[ind:].find('used.') #finds next instance of this, which immediately follows the number
                 if ind != -1 and end_ind != -1:
-                    cosm_thresh_used_dn = float(clean_hist_str[ind+24 : ind+end_ind])
+                    cosm_thresh_used_dn = float(clean_hist_str[ind+24 : ind+end_ind - 4])
             if cosm_thresh_used_dn is None: #if not available from HISTORY, use SAT_DN 
                 cosm_thresh_used_dn = datasets[i][0].ext_hdr['SAT_DN']
             cosmic_thresh_used_e = cosm_thresh_used_dn * datasets[i][0].ext_hdr['KGAINPAR']
@@ -713,6 +715,15 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
     unreliable_pix_map = unreliable_pix_map.astype(int)
     #unreliable_pix_masks = np.stack(unreliable_pix_masks) for debugging
     mean_stack = np.stack(mean_frames)
+    # Save mean_stack as a FITS file
+    try:
+        mean_stack_filename = dataset[-1].filename.split('.fits')[0] + '_mean_stack.fits'
+    except Exception:
+        mean_stack_filename = 'mean_stack.fits'
+    fits.PrimaryHDU(mean_stack).writeto(mean_stack_filename, overwrite=True)
+    fits.PrimaryHDU(EMgain_arr).writeto('EMgain_arr.fits', overwrite=True)
+    fits.PrimaryHDU(exptime_arr).writeto('exptime_arr.fits', overwrite=True)
+    fits.PrimaryHDU(weights).writeto('weights.fits', overwrite=True)
     mean_err_stack = np.stack(total_errs)
     mean_stat_err_stack = np.stack(stat_errs)
     weights = np.stack(weights).astype(float)

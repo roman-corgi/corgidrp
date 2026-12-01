@@ -121,6 +121,7 @@ def prescan_biassub(input_dataset, noise_maps=None, return_full_frame=False,
         # Fix that by replacing such rows (which deviate by at least the median bias amount) with the median bias
         unreliable_bias_rows = np.where(np.abs(medbyrow - np.median(medbyrow)) > num_stds * np.std(medbyrow)) 
         medbyrow[unreliable_bias_rows] = np.median(medbyrow)
+        #medbyrow[:] = np.median(al_prescan) #XXX custom for HOWFSC
         sterrbyrow = np.std(al_prescan[:,st:end], axis=1)[:, np.newaxis] * np.ones_like(image_data) / np.sqrt(al_prescan[:,st:end].shape[1])
         if noise_maps is not None:
             bias_offset = noise_maps.bias_offset
@@ -348,22 +349,23 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
         if i in oversat_frames:
             continue
         try: # use measured gain if available
-            emgain = frame.ext_hdr['EMGAIN_M']
+            emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_M']
         except:
-            if frame.ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
-                emgain = frame.ext_hdr['EMGAIN_A']
+            if crmasked_dataset.frames[i].ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
+                emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_A']
             else: # otherwise use commanded EM gain
-                emgain = frame.ext_hdr['EMGAIN_C']
+                emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_C']
         if cosm_tail == 'auto':
-            cosm_tail = int(np.round(emgain * cosm_tail_auto_factor)) 
+            cosm_tail_i = int(np.round(emgain * cosm_tail_auto_factor)) 
+        else:
+            cosm_tail_i = cosm_tail
         if emgain == 1:
             cosm_tail_i = 0
             # warn user of potential overriding of cosm_tail choice in EM gain = 1 case
             if cosm_tail != 0 and not print_once_done:
                 print("cosm_tail set to 0 for at least frame since cosmic tails only occur for EM gain > 1.")
                 print_once_done = True
-        else:
-            cosm_tail_i = cosm_tail
+
 
         curr_frame = crmasked_dataset.frames[i]
         arrtype = curr_frame.ext_hdr['ARRTYPE']
@@ -485,7 +487,23 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 labeled_ar, num_cr = label((m2[i] >= cr_dqval))
                 for j in range(1, np.nanmax(labeled_ar)+1):
                     CR_j_inds = np.where(labeled_ar == j)
-                    # Then add a tail at the bottom-right pixel of the CR:
+                    # Then add a tail to the CR: XXX
+                    # Add a tail at the end of each row segment in this connected CR
+                    for br_row in np.unique(CR_j_inds[0]):
+                        row_cols = CR_j_inds[1][CR_j_inds[0] == br_row]
+                        br_col = int(np.max(row_cols) + 1)
+
+                        if mode == 'full':
+                            mask_rav = m2[i].ravel()
+                            ncols = m2.shape[2]
+                            start_idx = int(br_row) * int(ncols) + int(br_col)
+                            end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
+                            mask_rav[start_idx:end_idx] += cr_dqval
+                            m2[i] = mask_rav.reshape(m2[i].shape)
+                        else:
+                            m2[i][int(br_row), br_col:min(int(br_col + cosm_tail_i), m2[i].shape[1])] += cr_dqval
+
+                    continue
                     br_row, br_col = CR_j_inds[0][-1], CR_j_inds[1][-1] + 1
                     if mode == 'full':
                         # compute flattened index for (br_row, br_col)
