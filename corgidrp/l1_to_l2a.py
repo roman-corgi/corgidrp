@@ -176,7 +176,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                        platescale=0.0218, pol_beams_sep_diam=7.5, 
                        pol_beams_alignment_angle_wp1=0, pol_beams_alignment_angle_wp2=45, coronagraph_iwa_radius=None,
                        median_filter_mode=0, cosm_thresh=0.95, 
-                       median_filter_size=(10,10), median_filter_histogram_nbins=21):
+                       median_filter_size=(10,10), median_filter_histogram_nbins=2000):
     """
     Detects cosmic rays in a given dataset. Updates the DQ to reflect the pixels that are affected.
 
@@ -448,7 +448,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 image_data = flag_cr_input
             med_mask = median_filter(image_data, size=median_filter_size)
             diff = image_data - med_mask
-            Icount, IbinEdges = np.histogram(diff, bins=int(median_filter_histogram_nbins))
+            Icount, IbinEdges = np.histogram(diff, bins=int(min(median_filter_histogram_nbins, np.unique(diff).size)))
 
             # find the minima in the histogram
             bV = np.logical_and(Icount[1:-1] <= Icount[:-2],
@@ -465,7 +465,27 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
             bV[np.where(binCenter<0)] = False
 
             # if there is a local max (e.g., background), restrict the local minimum 
-            # to be above this
+            # Find first inflection point above the dominant local maximum (background peak)
+            if np.any(bVmax):
+                # Indices of local maxima in full Icount indexing
+                local_max_inds = np.where(bVmax)[0] + 1
+                peak_idx = local_max_inds[np.argmax(Icount[local_max_inds])]
+
+                # Second derivative of histogram; first non-negative curvature after peak ~= inflection
+                d2 = np.diff(Icount.astype(float), n=2)  # maps to Icount index +1
+                start = max(peak_idx - 1, 0)
+                post_inflect = np.where(d2[start:] >= 0)[0]
+
+                if post_inflect.size > 0:
+                    infl_idx = start + post_inflect[0] + 1  # back to Icount indexing
+                else:
+                    infl_idx = peak_idx  # fallback
+
+                # Keep only minima above this inflection point
+                bV[:int(infl_idx)] = False
+
+                # Prevent the legacy local-max cutoff block below from reapplying a weaker cutoff
+                bVmax[:] = False
             if np.size(binCenter[1:-1][bVmax]) > 0:
                 binValmax = np.argmax(Icount[1:-1][bVmax])
                 IcountMaxInd = np.where(Icount[1:-1] == Icount[1:-1][bVmax][binValmax])[0]
@@ -485,7 +505,11 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 # First, make a labeled array, where each cosmic ray is numbered and that number is assigned 
                 # as the value for every pixel in that cosmic ray
                 labeled_ar, num_cr = label((m2[i] >= cr_dqval))
-                for j in range(1, np.nanmax(labeled_ar)+1):
+                if num_cr > 5000: #20000: #XXX make optional input; num_cr very high means no cosmic rays found, just parts of the FPN
+                    m2[i,:,:] = np.zeros_like(flag_cr_input)
+                    thresh = np.inf #i.e., no threshold cut
+                    num_cr = 0 # makes the for loop below not run, which is what we want
+                for j in range(1, num_cr+1):
                     CR_j_inds = np.where(labeled_ar == j)
                     # Then add a tail to the CR: XXX
                     # Add a tail at the end of each row segment in this connected CR
