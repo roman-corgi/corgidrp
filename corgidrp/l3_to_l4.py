@@ -50,11 +50,17 @@ def _nanmedian_filter_vectorized(arr, kernelsize):
         return np.nanmedian(flat, axis=-1)
 
 
-def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_threshold=0.01):
-    """Interpolate over bad pixels in image and error arrays using a median filter.
+def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_threshold=0.01,
+                       fill_value=0):
+    """Interpolate over bad pixels and fill any remaining NaNs.
+
+    Image and error values are interpolated using a local median filter. If the
+    window contains no usable values or if the pixel is not flagged in DQ map, 
+    the remaining NaNs use ``fill_value``.
+
     TODO: Add additional options for bad pixel replacement (e.g. 2d interpolation that
     can handle nans, constant value, etc.)
-
+    
     Args:
         input_dataset (corgidrp.data.Dataset): input L3 dataset with bad pixels
         kernelsize (int, optional): Size of median filter window in pixels. Defaults to 3.
@@ -63,10 +69,13 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
             full-array vectorized nanmedian filter is used instead of a sparse
             per-pixel loop. The vectorized path is faster when many pixels are
             bad; the sparse path is faster when very few are. Defaults to 0.01.
+        fill_value (float, optional): Value used for all NaNs remaining in the
+            image and error arrays after interpolation, including pre-existing
+            NaNs. Defaults to 0.
 
     Returns:
-        corgidrp.data.Dataset: A copy of the dataset with the bad pixels and error values interpolated over.
-        The bad pixel map is unchanged.
+        corgidrp.data.Dataset: A copy with bad image and error values interpolated
+            where possible and remaining NaNs filled. The bad pixel map is unchanged.
     """
 
     dataset = input_dataset.copy()
@@ -123,7 +132,19 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
                             im_err[err_prefix][r0:r1, c0:c1]
                         )
 
+    image_nan_mask = np.isnan(im_replaced)
+    error_nan_mask = np.isnan(err_replaced)
+    image_fill_count = int(np.count_nonzero(image_nan_mask))
+    error_fill_count = int(np.count_nonzero(error_nan_mask))
+    im_replaced[image_nan_mask] = fill_value
+    err_replaced[error_nan_mask] = fill_value
+
     history_msg = f"Interpolated over {bp_count} bad pixels with median filter size {kernelsize}."
+    if image_fill_count or error_fill_count:
+        history_msg += (
+            f" Filled {image_fill_count} remaining image NaNs and "
+            f"{error_fill_count} remaining error NaNs with {fill_value}."
+        )
     dataset.update_after_processing_step(history_msg,
                                          new_all_data=im_replaced,
                                          new_all_err=err_replaced)
@@ -1172,7 +1193,7 @@ def _stamp_wave_zeropoint(frame, cen_wave, x0, x0err, y0, y0err, dimx, dimy):
     frame.ext_hdr["WV0_DIMX"] = dimx
     frame.ext_hdr["WV0_DIMY"] = dimy
 
-def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset = None, subtract_no_offset_frames=True, additional_frame_sep_prikeys = None, additional_frame_sep_extkeys = None, xcent_guess = None, ycent_guess = None, bb_nb_dx = None, bb_nb_dy = None, return_all = False, host_sptype = None, allow_template_fallback = True, zeropoint_halfheight = None):
+def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset = None, subtract_no_offset_frames=True, additional_frame_sep_prikeys = None, additional_frame_sep_extkeys = None, tolerance = None, xcent_guess = None, ycent_guess = None, bb_nb_dx = None, bb_nb_dy = None, return_all = False, host_sptype = None, allow_template_fallback = True, zeropoint_halfheight = None):
     """
     A procedure for estimating the centroid of the zero-point image
     (satellite spot or PSF) taken through the narrowband filter (2C or 3D) and slit.
@@ -1194,6 +1215,8 @@ def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset
         three-group structure assumed. Defaults to True.
         additional_frame_sep_prikeys (list of str, optional): Additional primary header keywords (apart from VISITID) used to separate frames before zeropoint calculation. Default is None.
         additional_frame_sep_extkeys (list of str, optional): Extension header keywords used to separate frames before zeropoint calculation. Default is None.
+        tolerance (dict): we can split the dataset with a certain tolerance, if we split the dataset according to the FSMX/Y dithering, 
+                          we use a tolerance, default is 5 mas. 
         xcent_guess (float): initial x guess for the centroid fit for all frames
         ycent_guess (float): initial y guess for the centroid fit for all frames
         bb_nb_dx (float): horizontal image offset between the narrowband and broadband filters, in EXCAM pixels. 
@@ -1280,12 +1303,34 @@ def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset
     # Default is split satspot/science dataset according to VISITID
     pri_keys = ["VISITID"]
     ext_keys = additional_frame_sep_extkeys
+                
     if additional_frame_sep_prikeys is not None:
         pri_keys = ["VISITID"] + additional_frame_sep_prikeys
-    satspot_dataset, keywords_sat = sat_dataset.split_dataset(prihdr_keywords=pri_keys, exthdr_keywords=ext_keys)
+    #in case the dataset is split according to FSM values there should be a tolerance added, default is 5 mas
+    with_fsm = [False, None, None]
+    if ext_keys is not None and ('FSMX' in ext_keys or 'FSMY' in ext_keys):
+        if 'FSMX' in ext_keys:
+           indx = ext_keys.index('FSMX') + len(pri_keys)
+        if 'FSMY' in ext_keys:
+           indy = ext_keys.index('FSMY') + len(pri_keys)
+        with_fsm = [True, indx, indy]
+        if 'FSMX' in ext_keys:
+            if tolerance is None:
+                tolerance = {"FSMX": 5}
+            else:
+                if tolerance.get("FSMX") is None:   
+                   tolerance["FSMX"] = 5
+        if 'FSMY' in ext_keys:
+            if tolerance is None:
+                tolerance = {"FSMY": 5}
+            else:
+                if tolerance.get("FSMY") is None:   
+                   tolerance["FSMY"] = 5
+    
+    satspot_dataset, keywords_sat = sat_dataset.split_dataset(prihdr_keywords=pri_keys, exthdr_keywords=ext_keys, tolerances = tolerance)
     if with_science:
-        science_dataset, keywords_sci = sci_dataset.split_dataset(prihdr_keywords=pri_keys, exthdr_keywords=ext_keys)
-
+        science_dataset, keywords_sci = sci_dataset.split_dataset(prihdr_keywords=pri_keys, exthdr_keywords=ext_keys, tolerances = tolerance)
+        
     all_science_frames = []
     matched_sci_keywords = []
 
@@ -1336,15 +1381,37 @@ def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset
             offset_dataset, group_template, nb_filter, use_model_template, spec_filter_offset,
             xcent_guess = xcent_guess, ycent_guess = ycent_guess, bb_nb_dx = bb_nb_dx, bb_nb_dy = bb_nb_dy,
             halfheight = zeropoint_halfheight)
-
         if return_all or with_science == False:
             science_subset = offset_dataset
 
         if with_science:
-            matched_index_sci = [i for i, key in enumerate(keywords_sci) if key == keyword]
+            # we also have to check whether the visitid is the same and the FSM values are within the tolerance
+            if with_fsm[0]:
+                matched_index_sci = []
+                for i, key in enumerate(keywords_sci):
+                    is_match = []
+                    for k, ks in enumerate(key):
+                        if k == with_fsm[1]:
+                            if np.abs(float(ks) - float(keyword[k])) < list(tolerance.values())[0]:
+                                is_match.append(True)
+                            else:
+                                is_match.append(False)
+                        elif k == with_fsm[2]:
+                            if np.abs(float(ks) - float(keyword[k])) < list(tolerance.values())[1]:
+                                is_match.append(True)
+                            else:
+                                is_match.append(False)
+                        else:
+                            if ks == keyword[k]:
+                                is_match.append(True)
+                            else:
+                                is_match.append(False)
+                    if not False in is_match:
+                        matched_index_sci.append(i)
+            else:
+                matched_index_sci = [i for i, key in enumerate(keywords_sci) if key == keyword]
             science_subset = science_dataset[int(matched_index_sci[0])]
             matched_sci_keywords.append(keyword)
-
 
         science_frames = []
         for frame in science_subset:
@@ -1383,7 +1450,6 @@ def determine_wave_zeropoint(input_dataset, spec_filter_offset, template_dataset
             model_templates_used.append((os.path.basename(str(group_template[0].filepath)), group_sptype))
 
     sci_dataset = data.Dataset(all_science_frames)
-
     history_msg = "wavelength zeropoint values added to header"
     if len(model_templates_used) > 0:
         history_msg += ("; frames without matching narrowband frames were registered against the broadband "
