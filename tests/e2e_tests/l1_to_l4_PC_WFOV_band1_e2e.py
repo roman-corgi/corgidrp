@@ -184,7 +184,7 @@ def create_mock_calibrations(calibrations_dir):
     
 
 @pytest.mark.e2e    
-def test_l1_to_l4_pc_SPCWFOV_band1_e2e(e2edata_path,outputdir):
+def test_l1_to_l4_pc_SPCWFOV_band1_e2e(e2edata_path,e2eoutput_path):
     '''
     This test function loads simulated SPC WFOV band 1 photon-counted data
     and processes it from L1 to L4.
@@ -192,21 +192,17 @@ def test_l1_to_l4_pc_SPCWFOV_band1_e2e(e2edata_path,outputdir):
     Args:
         e2edata_path: location of the TVAC test data folder containing the data
                       used for mock calibrations
-        outputdir:    directory of the e2e output data
+        e2eoutput_path:    directory of the e2e output data
     '''
     # Initial Setup: specifying file paths and creating output directories
 
-    # Define the file paths for the TVAC test data (used for example calibrations)
-    processed_cal_path = os.path.join(e2edata_path, "TV-36_Coronagraphic_Data", "Cals")
-    TVAC_datadir = os.path.join(e2edata_path,"TV-36_Coronagraphic_Data","L1")
-    
     # Locate the L1 data relative to the e2edata_path
     l1_datadir = os.path.join(e2edata_path,"Photon_Counting_SPC_WFOV_Band1")
     
     # Create output directories for the test
 
     # Top-level output folder
-    test_outputdir = os.path.join(outputdir,"l1_to_l4_e2e")
+    test_outputdir = os.path.join(e2eoutput_path,'l1_to_l4_PC_WFOV_band1_e2e')
     for d in [test_outputdir]:
         os.makedirs(d, exist_ok=True)
 
@@ -316,16 +312,16 @@ if __name__=='__main__':
     # workflow.
     
     e2edata_dir = os.path.join(this_file_dir,'../../../TVAC_Test_Data/E2E_Test_Data/')
-    outputdir = 'l1_to_l4_PC_WFOV_band1_e2e'
+    e2eoutput_path = this_file_dir
      
     ap = argparse.ArgumentParser(description='run the l1->l4 end-to-end test')
     ap.add_argument("-tvac", "--e2edata_dir", default=e2edata_dir,
                     help="Path to CGI_TVAC_Data Folder [%(default)s]")
-    ap.add_argument("-o", "--outputdir", default=outputdir,
+    ap.add_argument("-o", "--e2eoutput_path", default=e2eoutput_path,
                     help="directory to write results to [%(default)s]")
     args = ap.parse_args()
     e2edata_dir = args.e2edata_dir
-    outputdir = args.outputdir
+    e2eoutput_path = args.e2eoutput_path
     
     # Run the test
-    test_l1_to_l4_pc_SPCWFOV_band1_e2e(e2edata_dir,outputdir)
+    test_l1_to_l4_pc_SPCWFOV_band1_e2e(e2edata_dir,e2eoutput_path)
