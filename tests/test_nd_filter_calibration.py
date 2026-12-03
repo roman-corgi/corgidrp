@@ -527,7 +527,7 @@ def test_nd_filter_calibration_with_fluxcal(dim_dir, stars_dataset_cached, phot_
             flux_or_irr="irr", 
             phot_kwargs=phot_kwargs
         )
-
+    assert fluxcal_obj.ext_hdr['BUNIT'] == 'erg/(s * cm^2)/(photoelectron/s)'
     results = nd_filter_calibration.create_nd_filter_cal(
         stars_dataset_cached,
         OD_RASTER_THRESHOLD,
@@ -861,6 +861,7 @@ def test_fluxcal_file_generation(dim_dir, output_dir):
     # check that the returned files are of the expected datatype
     assert isinstance(nd_cal_file, NDFilterSweetSpotDataset)
     assert isinstance(abs_flux_cal_file, FluxcalFactor)
+    assert abs_flux_cal_file.ext_hdr['BUNIT'].startswith('erg')
 
 '''
 BRIGHT_CACHE_DIR = "/Users/jmilton/Github/corgidrp/corgidrp/data/nd_filter_mocks/bright"
