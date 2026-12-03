@@ -6,7 +6,8 @@ from scipy.optimize import minimize
 # separation in lambda/D and multiply by pixel per lambda/D
 spot_separation_nfov = 6.5*(51.46*0.575/13) # 14.79
 spot_separation_spec = 6.0*(51.46*0.730/13) # 17.34
-spot_separation_wfov = 13*(51.46*0.825/13) # 42.4545
+spot_separation_wfov_b4 = 13*(51.46*0.825/13) # 42.4545
+spot_separation_wfov_b1 = 29.527748
 
 satellite_spot_parameters_defaults = {
     "NFOV": {
@@ -69,9 +70,9 @@ satellite_spot_parameters_defaults = {
             "nIter": 5,
         }
     },
-    "WFOV": {
+    "WFOVB4": {
         "offset": {
-            "spotSepPix": spot_separation_wfov,
+            "spotSepPix": spot_separation_wfov_b4,
             "roiRadiusPix": 4.5,
             "probeRotVecDeg": [0, 90],
             "nSubpixels": 100,
@@ -80,7 +81,7 @@ satellite_spot_parameters_defaults = {
             "nIter": 6,
         },
         "separation": {
-            "spotSepPix": spot_separation_wfov,
+            "spotSepPix": spot_separation_wfov_b4,
             "roiRadiusPix": 4.5,
             "probeRotVecDeg": [0, 90],
             "nSubpixels": 100,
@@ -88,6 +89,26 @@ satellite_spot_parameters_defaults = {
             "stepSize": 0.25,
             "nIter": 5,
         }
+    },
+    "WFOVB1": {
+        "offset": {
+            "spotSepPix": spot_separation_wfov_b1,
+            "roiRadiusPix": 4.5,
+            "probeRotVecDeg": [0, 90],
+            "nSubpixels": 100,
+            "nSteps": 7,
+            "stepSize": 1,
+            "nIter": 6,
+        },
+        "separation": {
+            "spotSepPix": spot_separation_wfov_b1,
+            "roiRadiusPix": 4.5,
+            "probeRotVecDeg": [0, 90],
+            "nSubpixels": 100,
+            "nSteps": 21,
+            "stepSize": 0.25,
+            "nIter": 5,
+            }
     }
 }
 
