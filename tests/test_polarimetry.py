@@ -56,6 +56,10 @@ def test_image_splitting():
     image_WP2_wfov.err[0, 390, 634] = 2
     image_WP2_wfov.dq[634, 390] = 1
     image_WP2_wfov.dq[390, 634] = 2
+    # position keywords on WP1 (WP2 keeps the header template's unset EACQ_COL/ROW = 0)
+    image_WP1_wfov.ext_hdr['EACQ_COL'], image_WP1_wfov.ext_hdr['EACQ_ROW'] = 512.0, 512.0
+    image_WP1_wfov.ext_hdr['STARLOCX'], image_WP1_wfov.ext_hdr['STARLOCY'] = 513.0, 511.5
+    image_WP1_wfov.ext_hdr['CRPIX1'], image_WP1_wfov.ext_hdr['CRPIX2'] = 511.0, 511.0
     input_dataset_wfov = data.Dataset([image_WP1_wfov, image_WP2_wfov])
 
     ## leave image_size parameter blank so the function automatically determines size
@@ -97,6 +101,17 @@ def test_image_splitting():
     assert (output_dataset_autocrop_wfov.frames[1].err == expected_err_autocrop_wfov).all()
     assert (output_dataset_autocrop_wfov.frames[0].dq == expected_dq_autocrop_wfov).all()
     assert (output_dataset_autocrop_wfov.frames[1].dq == expected_dq_autocrop_wfov).all()
+    # test the header keywords (after the save/load round trip): the split center is at the cutout center of both
+    # slices, so EACQ_COL/ROW, STARLOCX/Y and CRPIX1/2 shift by (cutout center - split center), DETPIX0X/Y and
+    # DETPIX1X/Y hold the detector position of each slice's origin
+    wp1 = [frame for frame in output_dataset_autocrop_wfov if frame.ext_hdr['DPAMNAME'] == 'POL0'][0]
+    # half the default 7.5" beam separation in 0.0218"/pixel, rounded as in split_image_by_polarization_state
+    displacement_wp1 = int(round(7.5 / (2 * 0.0218)))
+    assert (wp1.ext_hdr['EACQ_COL'], wp1.ext_hdr['EACQ_ROW']) == (img_center_wfov, img_center_wfov)
+    assert (wp1.ext_hdr['STARLOCX'], wp1.ext_hdr['STARLOCY']) == (img_center_wfov + 1.0, img_center_wfov - 0.5)
+    assert (wp1.ext_hdr['CRPIX1'], wp1.ext_hdr['CRPIX2']) == (img_center_wfov - 1.0, img_center_wfov - 1.0)
+    assert (wp1.ext_hdr['DETPIX0X'], wp1.ext_hdr['DETPIX0Y']) == (512 - displacement_wp1 - img_center_wfov, 512 - img_center_wfov)
+    assert (wp1.ext_hdr['DETPIX1X'], wp1.ext_hdr['DETPIX1Y']) == (512 + displacement_wp1 - img_center_wfov, 512 - img_center_wfov)
 
     # test autocropping NFOV
     ## generate mock data
@@ -138,6 +153,15 @@ def test_image_splitting():
     assert (output_dataset_autocrop_nfov.frames[1].err == expected_err_autocrop_nfov).all()
     assert (output_dataset_autocrop_nfov.frames[0].dq == expected_dq_autocrop_nfov).all()
     assert (output_dataset_autocrop_nfov.frames[1].dq == expected_dq_autocrop_nfov).all()
+
+    # test that the split center defaults to the acquisition position: beams centered elsewhere on the detector
+    # still land in the middle of their cutouts, and the keywords follow
+    image_offcenter = mocks.create_mock_l2b_polarimetric_image(image_center=(530, 500), dpamname='POL0', observing_mode='NFOV', left_image_value=1, right_image_value=2)
+    image_offcenter.ext_hdr['EACQ_COL'], image_offcenter.ext_hdr['EACQ_ROW'] = 530.0, 500.0
+    output_offcenter = l2b_to_l3.split_image_by_polarization_state(data.Dataset([image_offcenter]))
+    assert output_offcenter.frames[0].data == pytest.approx(expected_output_autocrop_nfov)
+    assert (output_offcenter.frames[0].ext_hdr['EACQ_COL'], output_offcenter.frames[0].ext_hdr['EACQ_ROW']) == (img_center_nfov, img_center_nfov)
+    assert output_offcenter.frames[0].ext_hdr['DETPIX0Y'] == 500 - img_center_nfov
 
     # test cropping with alignment angle input
     image_WP1_custom_angle = mocks.create_mock_l2b_polarimetric_image(dpamname='POL0', observing_mode='NFOV', left_image_value=1, right_image_value=2, alignment_angle=5)
