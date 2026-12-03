@@ -11,7 +11,8 @@
         {
             "name": "get_pc_mean",
             "calibs" : {
-                "Dark" : "AUTOMATIC, OPTIONAL"
+                "Dark" : "AUTOMATIC, OPTIONAL",
+                "DetectorParams" : "AUTOMATIC"
             },
             "keywords" : {
                 "dataset_copy" : false
