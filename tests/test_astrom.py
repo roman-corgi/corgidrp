@@ -1,5 +1,6 @@
 import os
 import pickle
+import warnings
 import numpy as np
 import pytest
 import corgidrp
@@ -762,6 +763,324 @@ def test_boresight_with_proper_motions():
     years = (Time(MJD_2026, format="mjd") - CATALOG_EPOCH).to_value("yr")
     assert east_u - east == pytest.approx(-bulk["pmra"] * years, abs=2)
     assert north_u - north == pytest.approx(-bulk["pmdec"] * years, abs=2)
+
+
+@pytest.fixture(scope="module")
+def offset_frame():
+    """One mock frame whose stars are offset from the header pointing by (1.5", -1") and the brightest 25 sources in it."""
+    offset = (1.5 / 3600 / np.cos(np.radians(-69.514)), -1. / 3600)
+    frame = mocks.create_astrom_data(field_path=astrom.default_field_path, rotation=20, vignette_radius=None, offset=offset)[0]
+    sources = astrom.find_source_locations(frame.data, threshold=25)
+    return frame, sources
+
+
+def _match(frame, sources, **keywords):
+    """match_sources on a copy of the frame, so that the STAR keywords it writes do not leak between tests."""
+    return astrom.match_sources(frame.copy(), sources, astrom.default_field_path, rad=0.012, **keywords)
+
+
+def test_match_sources_from_header_finds_offset_pointing(offset_frame):
+    """The stars are matched from the header pointing and PA_APER although they are 1.8" from where it predicts them."""
+    frame, sources = offset_frame
+    matches = _match(frame, sources)
+    assert matches.meta["match_method"] == "header"
+    assert len(matches) >= 20
+    platescale, northangle = astrom.matched_platescale_and_northangle(
+        np.array([matches["x"], matches["y"]]).T, SkyCoord(matches["RA"], matches["DEC"], unit="deg"))
+    assert platescale == pytest.approx(21.8, rel=1e-3)
+    assert northangle == pytest.approx(20, abs=0.05)
+
+
+def test_match_sources_drops_repeated_and_spurious_detections(offset_frame):
+    """A second detection of a star and a detection without a star are not matched."""
+    frame, sources = offset_frame
+    extra = sources.copy()
+    extra.add_row([sources["x"][0] + 1.5, sources["y"][0]])  # the same star again, 1.5 px away
+    extra.add_row([sources["x"][0] + 60., sources["y"][0] + 60.])  # no star here
+    matches = _match(frame, extra)
+    assert len(np.unique(matches["RA"])) == len(matches)
+    assert sources["x"][0] in matches["x"] and sources["x"][0] + 1.5 not in matches["x"]
+    assert sources["x"][0] + 60. not in matches["x"]
+
+
+def test_match_sources_without_pa_aper_uses_triangle_search(offset_frame):
+    """Without PA_APER the triangle search is used, with a warning, and gives the same matches."""
+    frame, sources = offset_frame
+    no_pa = frame.copy()
+    del no_pa.pri_hdr["PA_APER"]
+    with pytest.warns(UserWarning, match="triangle search"):
+        matches = _match(no_pa, sources, comparison_threshold=20)
+    assert matches.meta["match_method"] == "triangle"
+    header_matches = _match(frame, sources)
+    assert list(matches["RA"]) == list(header_matches["RA"])
+
+
+def test_match_sources_rejects_north_angle_contradicting_pa_aper(offset_frame):
+    """A match is not accepted if its north angle disagrees with PA_APER; nothing matching is an error, not a crash."""
+    frame, sources = offset_frame
+    wrong_pa = frame.copy()
+    wrong_pa.pri_hdr["PA_APER"] = 50.
+    with pytest.raises(ValueError, match="found no match"):
+        _match(wrong_pa, sources, comparison_threshold=20)
+    just_outside = frame.copy()
+    just_outside.pri_hdr["PA_APER"] = frame.pri_hdr["PA_APER"] + 3.
+    with pytest.raises(ValueError, match="found no match"):
+        _match(just_outside, sources, comparison_threshold=20)
+
+    rng = np.random.default_rng(3)
+    random_sources = Table({"x": rng.uniform(100, 900, 25), "y": rng.uniform(100, 900, 25)})
+    with pytest.raises(ValueError, match="found no match"):
+        _match(frame, random_sources, comparison_threshold=10)
+
+
+def test_distortion_with_frames_to_combine(offset_frame):
+    """find_distortion works with frames_to_combine and recovers no distortion from undistorted mock frames."""
+    frame, _ = offset_frame
+    dataset = data.Dataset([frame.copy() for _ in range(3)])
+    astrom_cal = astrom.boresight_calibration(dataset, field_path=astrom.default_field_path, frames_to_combine=True,
+                                              find_threshold=15, find_distortion=True, fitorder=1)
+    no_distortion = [0, 0, 500, 0, 0, 500, 0, 0]  # order 1, x then y coefficients
+    np.testing.assert_allclose(astrom_cal.distortion_coeffs[:-1], no_distortion, atol=0.5)
+
+
+def test_distortion_inputs_without_usable_errors_use_uniform_weights(offset_frame, monkeypatch):
+    """If measure_offset gives no finite errors, the pairs are weighted uniformly instead of all dropping out of the fit."""
+    frame, sources = offset_frame
+    matches = _match(frame, sources[:6])
+    monkeypatch.setattr(astrom, "measure_offset", lambda *args, **kwargs: ((0., 0.), (np.inf, np.inf, np.inf)))
+    with pytest.warns(UserWarning, match="no usable errors"):
+        _, _, _, errs = astrom.format_distortion_inputs([frame], [matches])
+    assert np.all(errs == 1)
+
+
+def test_distortion_fit_rejects_wrong_matches(offset_frame):
+    """Pairs with a star matched to the wrong catalogue position are rejected, so the fit stays close to no distortion."""
+    frame, sources = offset_frame
+    matches = _match(frame, sources)
+    first, offsets, true_offsets, errs = astrom.format_distortion_inputs([frame], [matches], position_error=0.1)
+    wrong = matches.copy()
+    wrong["RA"][3] += 0.3 / 3600  # 0.3" east, about 14 pixels
+    _, _, wrong_true_offsets, _ = astrom.format_distortion_inputs([frame], [wrong], position_error=0.1)
+    kwargs = dict(platescale=21.8, northangle=20., fitorder=1)
+    clipped, _ = astrom.compute_distortion(first, offsets, wrong_true_offsets, errs, **kwargs)
+    unclipped, _ = astrom.compute_distortion(first, offsets, wrong_true_offsets, errs, clip_sigma=None, **kwargs)
+    reference, _ = astrom.compute_distortion(first, offsets, true_offsets, errs, **kwargs)
+    np.testing.assert_allclose(clipped, reference, atol=0.05)
+    assert np.max(np.abs(unclipped - reference)) > 10 * np.max(np.abs(clipped - reference))
+    no_rounds, _ = astrom.compute_distortion(first, offsets, wrong_true_offsets, errs, clip_max_iterations=0, **kwargs)
+    np.testing.assert_array_equal(no_rounds, unclipped)
+
+
+def _undistorted_pairs(stars_by_frame, platescale=21.8):
+    """All star pairs within each frame, with the sky offsets of an undistorted detector at north angle 0."""
+    first, offsets, sky = [], [], []
+    for stars in stars_by_frame:
+        for i in range(len(stars)):
+            for j in range(i + 1, len(stars)):
+                d = stars[j] - stars[i]
+                first.append(stars[i])
+                offsets.append(d)
+                sky.append([np.hypot(*d) * platescale, np.degrees(np.arctan2(-d[0], d[1]))])
+    first, offsets, sky = np.array(first).T, np.array(offsets).T, np.array(sky).T
+    return first, offsets, sky, np.ones_like(first)
+
+
+# the pairs carry no distortion, so the determined fits correctly return the initial guess
+@pytest.mark.filterwarnings("ignore:The distortion fit returned its initial guess:UserWarning")
+@pytest.mark.filterwarnings("ignore:compute_distortion. the stars give:UserWarning")
+@pytest.mark.parametrize("order, stars_per_frame, determined", [
+    (1, [3], False), (1, [4], True), (2, [8], False), (2, [9], True), (2, [5, 5], True), (3, [15], False), (3, [10, 7], True)])
+def test_distortion_needs_enough_stars_for_its_order(order, stars_per_frame, determined):
+    """The fit needs the stars to constrain every non-constant term: sum over frames of (stars - 1) >= (order + 1)**2 - 1."""
+    rng = np.random.default_rng(0)
+    pairs = _undistorted_pairs([rng.uniform(50, 970, (n, 2)) for n in stars_per_frame])
+    if determined:
+        coeffs, _ = astrom.compute_distortion(*pairs, platescale=21.8, northangle=0., fitorder=order)
+        n = (order + 1) ** 2
+        no_distortion = np.zeros(2 * n)
+        no_distortion[[order + 1, n + 1]] = 500
+        np.testing.assert_allclose(coeffs[[k for k in range(2 * n) if k not in (0, n)]],
+                                   no_distortion[[k for k in range(2 * n) if k not in (0, n)]], atol=1e-3)
+    else:
+        with pytest.raises(ValueError, match="independent offsets for the"):
+            astrom.compute_distortion(*pairs, platescale=21.8, northangle=0., fitorder=order)
+
+
+@pytest.mark.filterwarnings("ignore:The distortion fit returned its initial guess:UserWarning")
+def test_distortion_warns_when_few_stars_constrain_the_order():
+    """A fit with just enough stars for its order runs but warns; one with plenty of stars does not."""
+    rng = np.random.default_rng(3)
+    with pytest.warns(UserWarning, match="15 independent pair offsets for the 15 non-constant terms"):
+        astrom.compute_distortion(*_undistorted_pairs([rng.uniform(50, 970, (16, 2))]), platescale=21.8, northangle=0., fitorder=3)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        astrom.compute_distortion(*_undistorted_pairs([rng.uniform(50, 970, (40, 2))]), platescale=21.8, northangle=0., fitorder=2)
+    assert not any("independent pair offsets" in str(w.message) for w in caught)
+
+
+def test_distortion_names_too_few_residuals():
+    """Pairs that determine every term but give fewer residuals than coefficients are refused for that reason."""
+    rng = np.random.default_rng(1)
+    pairs = _undistorted_pairs([rng.uniform(50, 970, (2, 2)) for _ in range(3)])
+    with pytest.raises(ValueError, match="give 6 residuals for 8 coefficients"):
+        astrom.compute_distortion(*pairs, platescale=21.8, northangle=0., fitorder=1)
+
+
+def test_distortion_recovers_a_known_distortion():
+    """A distortion put into the star positions comes back out of compute_distortion and transform_coeff_to_map."""
+    order, n = 2, 9
+    true = np.zeros(2 * n)
+    true[[order + 1, n + 1]] = 500                       # identity: L_1(x) for x, L_1(y) for y
+    true[2 * (order + 1)] = 0.6                          # x term L_2(x)
+    true[n + 1 * (order + 1) + 1] = 500 - 0.8            # y term L_1(x) L_1(y) on top of a slightly smaller y scale
+    true[n + 2] = 0.4                                    # y term L_2(y)
+    scale = 500. ** (np.arange(order + 1)[:, None] + np.arange(order + 1)[None, :])
+    cx, cy = true[:n].reshape(order + 1, order + 1) / scale, true[n:].reshape(order + 1, order + 1) / scale
+
+    rng = np.random.default_rng(2)
+    stars = rng.uniform(30, 990, (40, 2))
+    corrected = np.column_stack([np.polynomial.legendre.legval2d(stars[:, 0] - 512, stars[:, 1] - 512, c) for c in (cx, cy)])
+    first, offsets, sky = [], [], []
+    for i in range(len(stars)):
+        for j in range(i + 1, len(stars)):
+            d = corrected[j] - corrected[i]
+            first.append(stars[i])
+            offsets.append(stars[j] - stars[i])
+            sky.append([np.hypot(*d) * 21.8, np.degrees(np.arctan2(-d[0], d[1]))])
+    first, offsets, sky = np.array(first).T, np.array(offsets).T, np.array(sky).T
+
+    coeffs, _ = astrom.compute_distortion(first, offsets, sky, np.ones_like(first), platescale=21.8, northangle=0., fitorder=order)
+    fitted_maps = astrom.transform_coeff_to_map(coeffs, order, (1024, 1024))
+    true_maps = astrom.transform_coeff_to_map(true, order, (1024, 1024))
+    assert np.max(np.abs(true_maps[0])) > 0.3
+    for fitted, expected in zip(fitted_maps, true_maps):
+        np.testing.assert_allclose(fitted, expected, atol=1e-3)
+
+
+def test_boresight_uses_field_matches(offset_frame, monkeypatch):
+    """Given field_matches, boresight_calibration uses them and does not search for sources itself."""
+    frame, sources = offset_frame
+    matches = _match(frame, sources)
+    automatic = astrom.boresight_calibration(data.Dataset([frame.copy()]), field_path=astrom.default_field_path,
+                                             find_threshold=25)
+    monkeypatch.setattr(astrom, "find_source_locations", lambda *args, **kwargs: pytest.fail("searched for sources"))
+    given = astrom.boresight_calibration(data.Dataset([frame.copy()]), field_path=astrom.default_field_path,
+                                         field_matches=matches)
+    assert given.platescale == pytest.approx(automatic.platescale, rel=1e-6)
+    assert given.northangle == pytest.approx(automatic.northangle, abs=1e-6)
+
+
+def test_match_sources_rejects_match_of_few_of_many_sources(offset_frame):
+    """A match that explains only a few of many sources is rejected, although it has min_matches stars.
+
+    With many sources some shift lines up a few of them with catalogue stars by chance, so a match must also
+    cover min_match_fraction of the brightest sources. Here 4 real stars are hidden among 26 positions at least 15 pixels
+    from any catalogue star, so the best match has the 4 real stars only.
+    """
+    frame, sources = offset_frame
+    # catalogue positions on the detector, through the affine transformation of the correct match
+    matches = _match(frame, sources)
+    field = astrom.catalog_at_epoch(astrom.read_field_catalog(astrom.default_field_path), frame.ext_hdr["MJDSRT"])
+    sky = SkyCoord(field["RA"], field["DEC"], unit="deg")
+    sky = sky[sky.separation(SkyCoord(frame.pri_hdr["RA"], frame.pri_hdr["DEC"], unit="deg")).deg <= 0.02]
+    matched_sky = SkyCoord(matches["RA"], matches["DEC"], unit="deg")
+    ideal = astrom.project_to_pixels(matched_sky, matched_sky[0], (0, 0), 21.8, 20.)
+    affine = np.linalg.lstsq(np.column_stack([ideal, np.ones(len(ideal))]), np.array([matches["x"], matches["y"]]).T,
+                             rcond=None)[0]
+    catalogue_pix = np.column_stack([astrom.project_to_pixels(sky, matched_sky[0], (0, 0), 21.8, 20.), np.ones(len(sky))]) @ affine
+    rng = np.random.default_rng(1)
+    candidates = rng.uniform(100, 900, (2000, 2))
+    distance = np.min(np.hypot(*(candidates[:, None, :] - catalogue_pix[None, :, :]).transpose(2, 0, 1)), axis=1)
+    empty = candidates[distance > 15][:26]
+    few = Table({"x": np.concatenate([sources["x"][:4], empty[:, 0]]), "y": np.concatenate([sources["y"][:4], empty[:, 1]])})
+
+    # the header vote finds no 4 stars that pass refinement here, so the triangle search makes the match
+    with pytest.warns(UserWarning, match="triangle search"):
+        assert len(_match(frame, few, comparison_threshold=20, min_match_fraction=0)) == 4
+    with pytest.raises(ValueError, match="8 of them among the brightest 30 sources"):
+        _match(frame, few, comparison_threshold=20)
+
+
+@pytest.fixture(scope="module")
+def far_offset_frame():
+    """One mock frame whose stars are 7" from where the header pointing predicts them, and its brightest 25 sources."""
+    offset = (0., 7. / 3600)
+    frame = mocks.create_astrom_data(field_path=astrom.default_field_path, rotation=20, vignette_radius=None, offset=offset)[0]
+    sources = astrom.find_source_locations(frame.data, threshold=25)
+    return frame, sources
+
+
+def test_match_sources_header_window_covers_larger_pointing_errors(far_offset_frame):
+    """The default max_pointing_offset (10") lets the header match find stars 7" from the predicted positions."""
+    frame, sources = far_offset_frame
+    matches = _match(frame, sources)
+    assert matches.meta["match_method"] == "header"
+    assert len(matches) >= 20
+    platescale, northangle = astrom.matched_platescale_and_northangle(
+        np.array([matches["x"], matches["y"]]).T, SkyCoord(matches["RA"], matches["DEC"], unit="deg"))
+    assert platescale == pytest.approx(21.8, rel=1e-3)
+    assert northangle == pytest.approx(20, abs=0.05)
+    with pytest.warns(UserWarning, match="triangle search"):
+        narrow = _match(frame, sources, comparison_threshold=20, max_pointing_offset=3)
+    assert narrow.meta["match_method"] == "triangle"
+    assert list(narrow["RA"]) == list(matches["RA"])
+
+
+def test_median_angle_across_the_wrap():
+    """Angles on both sides of +-180 deg have a median near 180, not near 0."""
+    assert abs(abs(astrom.median_angle([179.9, -179.9, 179.8, -179.7])) - 180) < 0.3
+    assert astrom.median_angle([10., 12., 11., 50.]) == pytest.approx(11.5)
+
+
+def test_matched_north_angle_near_180_with_noise():
+    """With noisy positions at a north angle of 180 deg the pair angles straddle the wrap; the north angle stays at 180."""
+    rng = np.random.default_rng(4)
+    sky = SkyCoord(80.55 + rng.uniform(-3, 3, 8) / 3600 / np.cos(np.radians(-69.51)), -69.51 + rng.uniform(-3, 3, 8) / 3600, unit="deg")
+    exact = astrom.project_to_pixels(sky, sky[0], (512, 512), 21.8, 180.)
+    for _ in range(50):
+        noisy = exact + rng.normal(0, 0.1, exact.shape)
+        platescale, northangle = astrom.matched_platescale_and_northangle(noisy, sky)
+        assert abs(abs(northangle) - 180) < 0.5
+
+
+def test_match_method_triangle_alone_gives_the_header_match(offset_frame):
+    """match_method='triangle' skips the header match, without the fallback warning, and finds the same stars."""
+    frame, sources = offset_frame
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        matches = _match(frame, sources, comparison_threshold=20, match_method="triangle")
+    assert not any("triangle search was used instead" in str(w.message) for w in caught)
+    assert matches.meta["match_method"] == "triangle"
+    assert set(matches["RA"]) == set(_match(frame, sources)["RA"])
+
+
+def test_match_method_header_does_not_fall_back(offset_frame, far_offset_frame):
+    """match_method='header' raises where the header match fails, instead of falling back to the triangle search."""
+    frame, sources = offset_frame
+    no_pa = frame.copy()
+    del no_pa.pri_hdr["PA_APER"]
+    with pytest.raises(ValueError, match="needs PA_APER"):
+        _match(no_pa, sources, match_method="header")
+    far_frame, far_sources = far_offset_frame
+    with pytest.raises(ValueError, match="found no match .* the header pointing"):
+        _match(far_frame, far_sources, max_pointing_offset=3, match_method="header")
+    with pytest.raises(ValueError, match="found no match .* the header pointing"):
+        astrom.boresight_calibration(data.Dataset([far_frame.copy()]), field_path=astrom.default_field_path, find_threshold=25,
+                                     max_pointing_offset=3, match_method="header")
+    with pytest.raises(ValueError, match="match_method must be"):
+        _match(frame, sources, match_method="old")
+
+
+def test_header_match_catalogue_does_not_depend_on_search_rad(far_offset_frame):
+    """The header match takes its catalogue radius from max_pointing_offset, so a search_rad smaller than the field is enough.
+
+    The stars are 7" from the header pointing and reach about 18" from it, beyond a search_rad of 0.003 deg (11").
+    """
+    frame, sources = far_offset_frame
+    wide = _match(frame, sources)
+    narrow = astrom.match_sources(frame.copy(), sources, astrom.default_field_path, rad=0.003, match_method="header")
+    assert narrow.meta["match_method"] == "header"
+    assert set(narrow["RA"]) == set(wide["RA"])
 
 
 def test_platescale_pairs_reproducible(monkeypatch):
