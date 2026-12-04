@@ -70,7 +70,7 @@ satellite_spot_parameters_defaults = {
             "nIter": 5,
         }
     },
-    "WFOVB4": {
+    "WFOV": {
         "offset": {
             "spotSepPix": spot_separation_wfov_b4,
             "roiRadiusPix": 4.5,
