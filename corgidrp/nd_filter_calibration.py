@@ -125,7 +125,7 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
         phot_kwargs (dict, optional): Dictionary of keyword arguments to pass to calibrate_fluxcal_aper.
 
     Returns:
-        float: The average calibration factor.
+        data.FluxcalFactor: flux calibration file containing the averaged cal factor
     """
     if calspec_files is not None:
         one_calspec = False
@@ -138,31 +138,29 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
         phot_kwargs = {}
 
     cal_values = []
-    if phot_method == "Aperture":
-        for i, entry in enumerate(dim_stars_dataset):
-            if calspec_files is None:
-                file = None
+    err_values = []
+    for i, entry in enumerate(dim_stars_dataset):
+        if calspec_files is None:
+            file = None
+        else:
+            if one_calspec:
+                file = calspec_files
             else:
-                if one_calspec:
-                    file = calspec_files
-                else:
-                    file = calspec_files[i]
-            cal_values.append(fluxcal.calibrate_fluxcal_aper(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = phot_kwargs).fluxcal_fac)
-    elif phot_method == "Gaussian":
-        for i, entry in enumerate(dim_stars_dataset):
-            if calspec_files is None:
-                file = None
-            else:
-                if one_calspec:
-                    file = calspec_files
-                else:
-                    file = calspec_files[i]
-            cal_values.append(
-            fluxcal.calibrate_fluxcal_gauss2d(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = phot_kwargs).fluxcal_fac)
-    else:
-        raise ValueError("Photometry method must be either Aperture or Gaussian.")
-
-    return np.mean(cal_values)
+                file = calspec_files[i]
+        if phot_method == "Aperture":    
+            fluxFac = fluxcal.calibrate_fluxcal_aper(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = phot_kwargs)
+            cal_values.append(fluxFac.fluxcal_fac)
+            err_values.append(fluxFac.fluxcal_err)
+        elif phot_method == "Gaussian":
+            fluxFac = fluxcal.calibrate_fluxcal_gauss2d(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = phot_kwargs)
+            cal_values.append(fluxFac.fluxcal_fac)
+            err_values.append(fluxFac.fluxcal_err)
+        else:
+            raise ValueError("Photometry method must be either Aperture or Gaussian.")
+    
+    fluxFac.data[0] = np.mean(cal_values)
+    fluxFac.err[0] = np.sqrt(np.sum(np.square(err_values))/len(err_values))
+    return fluxFac
 
 
 # =============================================================================
@@ -537,8 +535,8 @@ def create_nd_filter_cal(stars_dataset,
         # if a fluxcal file is passed in, return just the ND filter calibration
         return sweet_spot_dataset
     else:
-        # if a new abs flux calibration is created, return that along wtih the ND filter calibration
-        fluxcal_data = FluxcalFactor(cal_factor, input_dataset=dim_stars_dataset)
+        # if a new abs flux calibration is created, return that along with the ND filter calibration
+        fluxcal_data = FluxcalFactor(cal_factor.fluxcal_fac, err = cal_factor.fluxcal_err, pri_hdr = cal_factor.pri_hdr, ext_hdr = cal_factor.ext_hdr, input_dataset=dim_stars_dataset)
         return Dataset([sweet_spot_dataset, fluxcal_data], allow_inhomogeneous_frames=True)
 
 
