@@ -473,6 +473,13 @@ def find_star(input_dataset,
             "All frames should have the same observing mode."
 
         observing_mode = observing_mode[0]
+        # Separate out the two WFOV observing modes (B1 and B4)
+        if observing_mode == 'WFOV':
+            cfam_temp = sci_frames[0].ext_hdr['CFAMNAME'][0]
+            if cfam_temp=='1':
+                observing_mode = 'WFOVB1'
+            elif cfam_temp=='4':
+                observing_mode = 'WFOV' # Leaving this as 'WFOV' for backwards compatibility.
 
         if subtract_no_offset_frames:
             # Split sat spot frames into the three acquisition groups by SCTSRT order.
