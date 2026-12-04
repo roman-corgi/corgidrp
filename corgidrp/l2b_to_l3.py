@@ -127,8 +127,8 @@ def divide_by_exptime(input_dataset):
 
 
 def split_image_by_polarization_state(input_dataset,
-                                      image_center_x=512,
-                                      image_center_y=512,
+                                      image_center_x=None,
+                                      image_center_y=None,
                                       separation_diameter_arcsec=7.5, 
                                       alignment_angle_WP1=0.0,
                                       alignment_angle_WP2=45.0,
@@ -141,9 +141,9 @@ def split_image_by_polarization_state(input_dataset,
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (L2b-level), should all be taken with the same color filter (same CFAMNAME header)
         image_center_x (optional, float): x pixel coordinate location of the center location between the two polarized images on the detector,
-            default is the detector center at x=512.0
+            defaults to each image's EACQ_COL, or to the detector center x=512.0 when that is missing or unset (-999 or 0)
         image_center_y (optional, float): y pixel coordinate location of the center location between the two polarized images on the detector,
-            default is the detector center at y=512.0
+            defaults to each image's EACQ_ROW, or to the detector center y=512.0 when that is missing or unset (-999 or 0)
         separation_diameter_arcsec (optional, float): Distance between the centers of the two polarized images on the detector in arcsec, 
             default for Roman CGI is 7.5"
         alignment_angle_WP1 (optional, float): the angle in degrees of how the two polarized images are aligned with respect to the horizontal
@@ -156,7 +156,7 @@ def split_image_by_polarization_state(input_dataset,
             default is 5, is overriden if a custom image size is provided
     
     Returns:
-        corgidrp.data.Dataset: The input dataset with each image now being a 2 x image_size x image_size datacube
+        corgidrp.data.Dataset: The input dataset with each image now being a 2 x image_size x image_size datacube.
     """
 
     passband = input_dataset[0].ext_hdr['CFAMNAME']
@@ -192,7 +192,11 @@ def split_image_by_polarization_state(input_dataset,
         # number of pixels between the coronagraph focal plane's outer radius and the image edge
         image_size = 2 * (radius_pix + padding)
     
-    for image in updated_dataset:
+    # the split center of each image: the arguments, else its acquisition position EACQ_COL/ROW, else the detector center
+    centers = [(image_center_x if image_center_x is not None else _acq_position(image.ext_hdr, 'EACQ_COL'),
+                image_center_y if image_center_y is not None else _acq_position(image.ext_hdr, 'EACQ_ROW'))
+               for image in updated_dataset]
+    for image, (image_center_x, image_center_y) in zip(updated_dataset, centers):
         im_data = image.data
         im_err = image.err
         im_dq = image.dq
@@ -270,10 +274,40 @@ def split_image_by_polarization_state(input_dataset,
         image.err = im_err_new
         image.dq = im_dq_new
 
+        # update the header keywords like crop() does: each beam is cropped about its own center, so the split center
+        # is at the same pixel of both slices and every position keyword shifts by (that pixel - the split center)
+        exthdr = image.ext_hdr
+        shift_x = center_left[0] - start_left[0] - image_center_x
+        shift_y = center_left[1] - start_left[1] - image_center_y
+        for kx, ky in (('EACQ_COL', 'EACQ_ROW'), ('CRPIX1', 'CRPIX2'), ('STARLOCX', 'STARLOCY')):
+            if kx in exthdr and ky in exthdr and _acq_position(exthdr, kx, None) is not None:
+                exthdr[kx] = float(exthdr[kx]) + shift_x
+                exthdr[ky] = float(exthdr[ky]) + shift_y
+        det_x0, det_y0 = exthdr.get('DETPIX0X', 0), exthdr.get('DETPIX0Y', 0)
+        exthdr.set('DETPIX0X', det_x0 + start_left[0], 'detector column of column 0 of slice 0')
+        exthdr.set('DETPIX0Y', det_y0 + start_left[1], 'detector row of row 0 of slice 0')
+        exthdr.set('DETPIX1X', det_x0 + start_right[0], 'detector column of column 0 of slice 1')
+        exthdr.set('DETPIX1Y', det_y0 + start_right[1], 'detector row of row 0 of slice 1')
     history_msg = 'images split by polarization state'
     updated_dataset.update_after_processing_step(history_msg)
     
     return updated_dataset
+
+
+def _acq_position(exthdr, key, default=512.0):
+    """
+    A pixel-position keyword, or ``default`` when it is missing or unset (-999, or the 0 of the header template).
+
+    Args:
+        exthdr (astropy.io.fits.Header): image extension header
+        key (str): keyword to read
+        default (float): value returned when the keyword is missing or unset
+
+    Returns:
+        float: the keyword's value, or ``default``
+    """
+    value = exthdr.get(key, -999.0)
+    return default if (value == -999.0 or value <= 0.0) else float(value)
 
 
 def crop(input_dataset, sizexy=None, centerxy=None):
