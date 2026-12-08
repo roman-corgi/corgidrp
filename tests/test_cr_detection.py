@@ -5,7 +5,7 @@ import corgidrp.data as data
 import corgidrp.mocks as mocks
 from corgidrp.mocks import get_pol_image_centers
 from corgidrp.l1_to_l2a import detect_cosmic_rays, remove_sat_images
-from corgidrp.detector import find_plateaus, calc_sat_fwc
+from corgidrp.detector import find_plateaus, calc_sat_fwc, detector_areas, cr_tail_length
 from corgidrp.data import Image, Dataset
 from corgidrp.spec import read_cent_wave
 
@@ -1220,3 +1220,132 @@ if __name__ == "__main__":
     test_remove_sat_images()
     test_oversaturated_frames_are_marked_not_removed()
     test_iwa_masking()
+
+
+def _model_test_dataset(nframes=5, gain=480., shape=(100, 100), seed=0, sat_spot=None):
+    """Frames with read noise and a bright static 'dark hole' scene (Gaussian speckle) in DN."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+    scene = 3000. * np.exp(-((yy - 50) ** 2 + (xx - 30) ** 2) / (2 * 2.0 ** 2))   # PSF-like source
+    frames = []
+    for i in range(nframes):
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        img = scene + rng.normal(0, 15., shape)
+        frame = data.Image(img, pri_hdr=prihdr, ext_hdr=exthdr)
+        frame.ext_hdr['EMGAIN_C'] = gain
+        frame.ext_hdr['EMGAIN_A'] = gain
+        frames.append(frame)
+    return data.Dataset(frames), scene
+
+
+def test_cr_tail_length_model():
+    '''The empirical tail length grows with row charge and with lower thresholds.'''
+    from corgidrp.detector import cr_tail_length
+    assert cr_tail_length(0) == 0
+    assert cr_tail_length(1e3) < cr_tail_length(1e4) < cr_tail_length(1e5)
+    assert cr_tail_length(1e4, 50) <= cr_tail_length(1e4, 20) <= cr_tail_length(1e4, 5)
+    # tabulated value at a table node
+    assert cr_tail_length(10 ** 4.393, 20) == 17
+
+
+def test_temporal_detection_model_masking_in_dark_hole_not_scene():
+    '''cr_detection='temporal' with cr_masking='model' finds a CR on top of a bright static source, masks every CR row and its tail,
+    and does not flag the static source itself.'''
+    dataset, scene = _model_test_dataset()
+    # CR on frame 2, three rows tall, sitting on the static source (row 49-51, cols 28-32)
+    cr = np.zeros_like(scene)
+    cr[49:52, 28:33] = 9000.
+    tail = 2000. * np.exp(-np.arange(1, 40) / 4.)
+    for r in range(49, 52):
+        cr[r, 33:72] += tail
+    dataset[2].data = dataset[2].data + cr
+    out = detect_cosmic_rays(dataset, detector_params, k_gain, cr_detection='temporal', cr_masking='model')
+    dq = out[2].dq & 128
+    assert (dq[49:52, 28:33] == 128).all()            # CR head masked inside the bright scene
+    for r in range(49, 52):                            # every row gets a tail mask
+        L = cr_tail_length(
+            (cr[r, 28:33]).sum() + 0., 20)
+        assert (dq[r, 33:33 + min(L, 10)] == 128).all()
+    # other frames: the static source is not flagged
+    for i in (0, 1, 3, 4):
+        assert (out[i].dq & 128).sum() == 0
+    assert "cr_detection = 'temporal', cr_masking = 'model'" in str(out[2].ext_hdr['HISTORY']).replace('\n', '')
+
+
+def test_temporal_detection_full_frame_tail_into_overscan():
+    '''Full-frame input: CRs are searched in the image area and tails may run into the serial overscan.'''
+    rows, cols = detector_areas['SCI']['frame_rows'], detector_areas['SCI']['frame_cols']
+    r0, c0 = detector_areas['SCI']['image']['r0c0']
+    nc = detector_areas['SCI']['image']['cols']
+    rng = np.random.default_rng(3)
+    frames = []
+    for i in range(3):
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        img = rng.normal(0, 15., (rows, cols))
+        f = data.Image(img, pri_hdr=prihdr, ext_hdr=exthdr)
+        f.ext_hdr['EMGAIN_C'] = 480.; f.ext_hdr['EMGAIN_A'] = 480.
+        f.ext_hdr['ARRTYPE'] = 'SCI'
+        frames.append(f)
+    ds = data.Dataset(frames)
+    rr, cc = r0 + 500, c0 + nc - 3        # CR head 3 px before the image-area right edge
+    ds[1].data[rr, cc - 2:cc + 1] = 12000.
+    ds[1].data[rr, cc + 1:cc + 40] += 3000. * np.exp(-np.arange(1, 40) / 6.)
+    ds[0].data[5, 10] = 20000.            # bright pixel in the prescan: must not be flagged as a CR
+    out = detect_cosmic_rays(ds, detector_params, k_gain, cr_detection='temporal', cr_masking='model')
+    dq = out[1].dq & 128
+    assert (dq[rr, cc - 2:cc + 6] == 128).all()        # mask continues past the image area
+    assert (out[0].dq[5, 10] & 128) == 0
+
+
+def test_temporal_detection_fixed_masking():
+    '''cr_detection='temporal' with cr_masking='fixed' masks a cosm_box box around the brightest pixel,
+    which reaches further from the cosmic ray than the one-pixel dilation of cr_masking='model'.'''
+    dataset, scene = _model_test_dataset()
+    dataset[2].data[49:52, 28:33] += 9000.
+    fixed = detect_cosmic_rays(dataset, detector_params, k_gain, cr_detection='temporal', cr_masking='fixed',
+                               cosm_box=3, cosm_tail=5)
+    model = detect_cosmic_rays(dataset, detector_params, k_gain, cr_detection='temporal', cr_masking='model')
+    dq_fixed, dq_model = fixed[2].dq & 128, model[2].dq & 128
+    assert (dq_fixed[49:52, 28:33] == 128).all()
+    assert (dq_fixed[49:52, 33:38] == 128).all()             # 5-pixel tail after each row
+    assert dq_fixed[[47, 53], 25:36].any()                    # box of 3 around the brightest pixel
+    assert not dq_model[[47, 53]].any()                       # model: one-pixel dilation only
+    for i in (0, 1, 3, 4):
+        assert (fixed[i].dq & 128).sum() == 0
+
+
+def test_threshold_detection_model_masking():
+    '''cr_detection='threshold' with cr_masking='model': the plateau search only detects (no cosm_box box,
+    no cosm_tail tail) and the mask is the one-pixel dilation plus the model tail of the row.'''
+    image = np.zeros((20, 200))
+    image[8, 10:14] = 0.99 * fwcem / 8.7
+    prihdr, exthdr = mocks.create_default_L1_headers()
+    frame = data.Image(image, pri_hdr=prihdr, ext_hdr=exthdr)
+    frame.ext_hdr['EMGAIN_C'] = 1000.
+    frame.ext_hdr['EMGAIN_A'] = 1000.
+    out = detect_cosmic_rays(data.Dataset([frame]), detector_params, k_gain, cosm_filter=2,
+                             cr_masking='model')
+    dq = out[0].dq & 128
+    assert (dq[8, 10:30] == 128).all()        # plateau and model tail (the tail is at least 17 pixels here)
+    assert not dq[[5, 6, 10, 11]].any()       # no cosm_box box, only the one-pixel dilation
+
+
+def test_per_frame_gain_and_auto_tail():
+    '''With cosm_tail='auto', each frame uses its own EM gain (previously the first/last frame's was reused).'''
+    frames = []
+    for g in (100., 1000.):
+        image = np.zeros((20, 200))
+        image[8, 0:3] = 0.8 * fwcem / 8.7
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        f = data.Image(image, pri_hdr=prihdr, ext_hdr=exthdr)
+        f.ext_hdr['EMGAIN_C'] = g
+        f.ext_hdr['EMGAIN_A'] = g
+        frames.append(f)
+    ds = data.Dataset(frames)
+    out = detect_cosmic_rays(ds, detector_params, k_gain, sat_thresh=0.99, plat_thresh=0.85, cosm_filter=2,
+                             cosm_box=0, median_filter_mode=1, cosm_tail='auto', median_filter_size=(3, 3),
+                             cosm_tail_auto_factor=40 / 1000)
+    n0 = (out[0].dq[8] & 128 > 0).sum()
+    n1 = (out[1].dq[8] & 128 > 0).sum()
+    assert n1 - n0 == 40 - 4
+

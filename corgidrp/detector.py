@@ -615,3 +615,181 @@ def ENF(g, Nem):
         float : ENF, extra-noise function
     """
     return np.sqrt(2*(g-1)*g**(-(Nem+1)/Nem) + 1/g) 
+
+
+# ---------------------------------------------------------------------------
+# Empirical cosmic-ray model, built from 250,000 cosmic rays in the CAR114-117 on-orbit data
+# (dark hole excluded). Every detector row of a cosmic ray has its own serial tail (from the EM
+# register) whose amplitude depends on the charge in that row, in DN, and hardly on the EM gain.
+# CR_TAIL_TABLE[i, j] is the number of columns after the row's bright end over which the mean
+# tail still exceeds CR_TAIL_THRESH_DN[i], for a row charge of 10**CR_TAIL_LOG10Q[j] DN.
+# ---------------------------------------------------------------------------
+CR_TAIL_LOG10Q = np.array([2.228, 2.362, 2.644, 2.882, 3.133, 3.382, 3.631, 3.882, 4.143, 4.393,
+                           4.613, 4.833, 5.08, 5.344])
+CR_TAIL_THRESH_DN = np.array([100, 50, 30, 20, 10, 5, 3])
+CR_TAIL_TABLE = np.array([
+    [0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 10, 14, 18, 21],
+    [0, 0, 1, 2, 2, 3, 5, 6, 9, 11, 15, 24, 33, 46],
+    [1, 1, 2, 2, 3, 5, 6, 8, 11, 14, 21, 41, 54, 91],
+    [2, 2, 2, 3, 4, 6, 8, 10, 13, 17, 30, 64, 89, 116],
+    [2, 2, 4, 5, 6, 8, 11, 13, 17, 28, 61, 131, 206, 210],
+    [4, 4, 5, 7, 9, 11, 13, 17, 29, 56, 127, 299, 299, 299],
+    [4, 5, 7, 9, 11, 13, 17, 23, 47, 94, 222, 299, 299, 299]], dtype=float)
+
+
+def cr_tail_length(row_charge_dn, tail_threshold_dn=20):
+    """Number of pixels of serial tail to mask after one row of a cosmic ray (from CR_TAIL_TABLE).
+
+    Args:
+        row_charge_dn (float): charge (DN, bias subtracted) in this row of the cosmic ray.
+        tail_threshold_dn (float): mask the tail until its expected mean excess drops below this (DN).
+            Interpolated in log between the tabulated thresholds, 3 to 100 DN.
+
+    Returns:
+        int: number of pixels after the row's bright end to mask.
+    """
+    if row_charge_dn <= 0:
+        return 0
+    threshold = float(np.clip(tail_threshold_dn, CR_TAIL_THRESH_DN.min(), CR_TAIL_THRESH_DN.max()))
+    log_charge = np.log10(row_charge_dn)
+    lengths = [np.interp(log_charge, CR_TAIL_LOG10Q, row, left=0, right=row[-1]) for row in CR_TAIL_TABLE]
+    # interpolate between thresholds in log; the table is ordered by decreasing threshold
+    length = np.interp(np.log10(threshold), np.log10(CR_TAIL_THRESH_DN[::-1]), lengths[::-1])
+    return int(np.ceil(length))
+
+
+def robust_sigma(x):
+    """Gaussian-equivalent standard deviation from the median absolute deviation of the finite values
+    below the 99th percentile."""
+    x = np.asarray(x)[np.isfinite(x)]
+    if x.size == 0:
+        return np.nan
+    x = x[x <= np.percentile(x, 99)]
+    return 1.4826 * np.median(np.abs(x - np.median(x)))
+
+
+def cr_noise_map(scene_dn, read_sigma_dn, emgain, kgain, residual=None, variability=None):
+    """Noise (DN) of each pixel of a frame about a static scene.
+
+    Read noise, plus the EM-amplified shot noise of the scene, plus a term proportional to the scene
+    for frame-to-frame changes of the scene (pointing jitter, wavefront drift).
+
+    Args:
+        scene_dn (np.ndarray): static scene (DN, bias and background subtracted).
+        read_sigma_dn (float): read noise (DN).
+        emgain (float): EM gain.
+        kgain (float): k gain (e-/DN).
+        residual (np.ndarray): frame minus scene (DN). Used to measure the variability when that is None.
+        variability (float): fractional frame-to-frame variability of the scene. If None, it is measured
+            from the scatter of residual / scene in bright scene pixels, minus the expected shot and read noise.
+
+    Returns:
+        tuple: (noise map in DN, variability used)
+    """
+    scene = np.clip(scene_dn, 0, None)
+    excess_noise_factor_sq = 2.0 - 1.0 / max(emgain, 1.0)
+    variance = read_sigma_dn ** 2 + excess_noise_factor_sq * (emgain / kgain) * scene
+    if variability is None:
+        variability = 0.0
+        if residual is not None:
+            bright = scene > 30 * read_sigma_dn
+            if bright.sum() >= 50:
+                ratio = residual[bright] / scene[bright]
+                measured = 1.4826 * np.median(np.abs(ratio - np.median(ratio)))
+                expected = np.median(np.sqrt(variance[bright]) / scene[bright])
+                variability = float(np.sqrt(max(measured ** 2 - expected ** 2, 0)))
+    return np.sqrt(variance + (variability * scene) ** 2), variability
+
+
+def detect_cosmics_temporal(residual, noise_dn, emgain, kgain, seed_nsigma=10, seed_electrons=25,
+                            grow_nsigma=4, grow_electrons=3):
+    """Find cosmic rays as positive outliers of one frame from the static scene of its repeats.
+
+    Hysteresis segmentation: seed pixels above max(seed_nsigma * noise, seed_electrons) are grown
+    into the connected (8-neighbour) pixels above max(grow_nsigma * noise, grow_electrons). This keeps
+    whole multi-row heads and oblique tracks. Electron thresholds are converted with emgain / kgain.
+
+    Args:
+        residual (np.ndarray): frame minus static scene (DN).
+        noise_dn (np.ndarray or float): noise of each pixel (DN), e.g. from cr_noise_map. Set it to
+            infinity where no detection is wanted.
+        emgain (float): EM gain of the frame.
+        kgain (float): k gain (e-/DN).
+        seed_nsigma (float): seed threshold in units of the noise.
+        seed_electrons (float): seed threshold in electrons before EM gain.
+        grow_nsigma (float): grow threshold in units of the noise.
+        grow_electrons (float): grow threshold in electrons before EM gain.
+
+    Returns:
+        np.ndarray: boolean map of the cosmic-ray pixels.
+    """
+    dn_per_electron = emgain / kgain
+    seed = residual > np.maximum(seed_nsigma * noise_dn, seed_electrons * dn_per_electron)
+    grow = seed | (residual > np.maximum(grow_nsigma * noise_dn, grow_electrons * dn_per_electron))
+    labels, n_regions = ndimage.label(grow, structure=np.ones((3, 3)))
+    keep = np.zeros(n_regions + 1, bool)
+    keep[labels[seed]] = True
+    keep[0] = False
+    return keep[labels]
+
+
+def _cosmic_ray_rows(core, residual):
+    """Yield (row, columns, residual values) for every row of every connected (8-neighbour) cosmic ray."""
+    labels, _ = ndimage.label(core, structure=np.ones((3, 3)))
+    for number, region in enumerate(ndimage.find_objects(labels), start=1):
+        in_ray = labels[region] == number
+        for row_offset in np.nonzero(in_ray.any(axis=1))[0]:
+            row = region[0].start + row_offset
+            columns = np.nonzero(in_ray[row_offset])[0] + region[1].start
+            yield row, columns, residual[row, columns]
+
+
+def mask_cosmics_model(core, residual, tail_threshold_dn=20, dilation=1):
+    """Mask detected cosmic rays with the empirical model.
+
+    The cosmic-ray pixels are dilated by `dilation` pixels and every row of each cosmic ray gets a serial
+    tail after its bright end (the last pixel at least half the row's peak), of length
+    cr_tail_length(charge of that row, tail_threshold_dn). Tails may run past the image area.
+
+    Args:
+        core (np.ndarray): boolean map of the detected cosmic-ray pixels.
+        residual (np.ndarray): frame (DN), scene subtracted where available, used for each row's charge.
+        tail_threshold_dn (float): see cr_tail_length.
+        dilation (int): dilation (pixels) of the cosmic-ray pixels.
+
+    Returns:
+        np.ndarray: boolean mask.
+    """
+    mask = ndimage.binary_dilation(core, np.ones((3, 3)), iterations=int(dilation)) if dilation else core.copy()
+    for row, columns, values in _cosmic_ray_rows(core, residual):
+        length = cr_tail_length(values.sum(), tail_threshold_dn)
+        if length > 0:
+            bright_end = columns[values >= 0.5 * values.max()].max()
+            mask[row, bright_end + 1:bright_end + 1 + length] = True
+    return mask
+
+
+def mask_cosmics_fixed(core, residual, box, tail):
+    """Mask detected cosmic rays with a fixed box and tail, like flag_cosmics does for plateaus.
+
+    Masks the cosmic-ray pixels, a (2 * box + 1) square centred on the brightest pixel of each cosmic
+    ray, and `tail` pixels after the last pixel of each of its rows.
+
+    Args:
+        core (np.ndarray): boolean map of the detected cosmic-ray pixels.
+        residual (np.ndarray): frame (DN), used to find the brightest pixel of each cosmic ray.
+        box (int): half-width (pixels) of the box around the brightest pixel.
+        tail (int): tail length (pixels).
+
+    Returns:
+        np.ndarray: boolean mask.
+    """
+    mask = core.copy()
+    labels, _ = ndimage.label(core, structure=np.ones((3, 3)))
+    for number, region in enumerate(ndimage.find_objects(labels), start=1):
+        values = np.where(labels[region] == number, residual[region], -np.inf)
+        row, col = np.add(np.unravel_index(np.argmax(values), values.shape), (region[0].start, region[1].start))
+        mask[max(row - box, 0):row + box + 1, max(col - box, 0):col + box + 1] = True
+    for row, columns, _ in _cosmic_ray_rows(core, residual):
+        mask[row, columns.max() + 1:columns.max() + 1 + tail] = True
+    return mask
