@@ -101,6 +101,9 @@ def setup_module():
         psf.ext_hdr['FPAM_V'] = FPAM_V_CT
         psf.ext_hdr['FSAM_H'] = FSAM_H_CT
         psf.ext_hdr['FSAM_V'] = FSAM_V_CT
+        # create_ct_psfs offsets each PSF from pixel (512, 512) by FSMX/FSMY: that is the FPM center
+        psf.ext_hdr['EACQ_COL'] = 512.
+        psf.ext_hdr['EACQ_ROW'] = 512.
     # Input CT
     ct_in = half_psf/unocc_psf_norm
     # Add PSF images
@@ -1062,6 +1065,81 @@ def test_combine_frames_fsm_tolerance():
     ct_cal_split = corethroughput.generate_ct_cal(Dataset(offaxis_frames + repeat_frames + pupil_frames),
                                                   combine_frames=True, fsm_tolerance=1.)
     assert ct_cal_split.data.shape[0] == 2 * ct_cal_single.data.shape[0]
+
+def test_psf_search_ignores_artifacts_far_from_the_fsm_position():
+    """A pixel brighter than the PSF elsewhere in the frame neither captures the PSF location nor
+    enters its core, and a NaN pixel does not corrupt the CT (CAR-122.1 flight data had a 1000 e- dark
+    calibration artifact that captured the four faintest PSFs)."""
+    pupil_frames = [frame for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] == 'PUPIL']
+    offaxis = [frame.copy() for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] != 'PUPIL'][:4]
+    clean_pix, clean_ct = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + pupil_frames))
+    for frame in offaxis:
+        peak = np.nanmax(frame.data)
+        frame.data[900, 100] = 3 * peak      # brighter than the PSF: captures a frame-wide search
+        frame.data[100, 900] = 0.8 * peak    # above half the peak: enters a frame-wide core
+        frame.data[50, 50] = np.nan
+    pix, ct = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + pupil_frames))
+    assert np.allclose(pix, clean_pix)
+    assert np.allclose(ct, clean_ct)
+    # the frame-wide search (the previous behavior) lands on the artifact
+    pix_frame_wide, ct_frame_wide = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + pupil_frames),
+                                                                           psf_search_radius=None)
+    assert np.allclose(pix_frame_wide, [100, 900])
+    assert np.all(np.isfinite(ct_frame_wide))
+
+def test_psf_search_falls_back_without_acquisition_position():
+    """Without EACQ_COL/EACQ_ROW (header default 0) the PSF is located at the brightest pixel, with a warning."""
+    offaxis = [frame.copy() for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] != 'PUPIL'][:2]
+    for frame in offaxis:
+        frame.ext_hdr['EACQ_COL'] = 0.
+        frame.ext_hdr['EACQ_ROW'] = 0.
+    with pytest.warns(UserWarning, match='brightest pixel'):
+        pix = corethroughput.get_psf_pix(Dataset(offaxis))
+    assert np.allclose(pix, psf_loc_in[:2], atol=0.005)
+
+def test_centroid_clip_negative():
+    """Negative pixels in the ROI pull a flux-weighted centroid away unless they get zero weight."""
+    frame = np.zeros((41, 41))
+    frame[20, 20], frame[20, 19], frame[20, 21] = 10., 5., 5.
+    frame[20, 23] = -9.
+    x_clip, y_clip = corgidrp.astrom.centroid_with_roi(frame, roi_radius=3, clip_negative=True)
+    x_raw, _ = corgidrp.astrom.centroid_with_roi(frame, roi_radius=3)
+    assert (x_clip, y_clip) == (20., 20.)
+    assert x_raw < 19.
+
+def test_pupil_frames_are_averaged_not_median_combined():
+    """combine_frames=True median-combines repeats of each dither but averages the pupil fluxes; a pixelwise
+    median of high-EM-gain pupil frames is biased low."""
+    template = [frame for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] == 'PUPIL'][0]
+    pupils = []
+    for value in (1., 1., 4.):
+        pupil = template.copy()
+        pupil.data = np.zeros_like(template.data)
+        pupil.data[510:530, 510:530] = value
+        pupils.append(pupil)
+    offaxis = [frame for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] != 'PUPIL'][:3]
+    repeats = []
+    for frame in offaxis:
+        repeat = frame.copy()
+        repeat.ext_hdr['FSMX'] += 2.
+        repeats.append(repeat)
+    ct_cal = corethroughput.generate_ct_cal(Dataset(offaxis + repeats + pupils), combine_frames=True)
+    pix_mean, ct_mean = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + pupils))
+    assert ct_cal.data.shape[0] == 3
+    # match the PSFs by position: the combined dithers are not in input order
+    order = [np.argmin(np.hypot(*(pix_mean - xy).T)) for xy in ct_cal.ct_excam[:2].T]
+    assert np.allclose(ct_cal.ct_excam[2], ct_mean[order])
+
+def test_unocculted_flux_is_summed_in_an_aperture_about_the_pupil():
+    """Signal far from the pupil image (background residuals, hot pixels) is left out of the unocculted flux."""
+    pupil = [frame for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] == 'PUPIL'][0].copy()
+    pupil.data = pupil.data.copy()
+    pupil_flux = np.nansum(pupil.data)
+    pupil.data[900, 100] = 1000.         # far outside the aperture about the pupil
+    offaxis = [frame for frame in dataset_ct if frame.ext_hdr['DPAMNAME'] != 'PUPIL'][:2]
+    _, ct_aperture = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + [pupil]))
+    _, ct_full_frame = corethroughput.estimate_psf_pix_and_ct(Dataset(offaxis + [pupil]), pupil_radius=None)
+    assert np.allclose(ct_aperture * pupil_flux, ct_full_frame * (pupil_flux + 1000.))
 
 def test_generate_psf_cube_edge_padding():
     """
