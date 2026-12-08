@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import warnings
 import pytest
 import numpy as np
 import astropy.time as time
@@ -13,7 +14,7 @@ import corgidrp.caldb as caldb
 
 import corgidrp
 from corgidrp.mocks import (create_default_L3_headers, create_ct_psfs,
-    create_ct_interp, create_ct_cal)
+    create_ct_interp, create_ct_cal, create_ct_psfs_with_mask)
 from corgidrp.data import (Image, Dataset, FpamFsamCal, CoreThroughputCalibration,
     CoreThroughputMap)
 from corgidrp import corethroughput
@@ -101,9 +102,6 @@ def setup_module():
         psf.ext_hdr['FPAM_V'] = FPAM_V_CT
         psf.ext_hdr['FSAM_H'] = FSAM_H_CT
         psf.ext_hdr['FSAM_V'] = FSAM_V_CT
-        # create_ct_psfs offsets each PSF from pixel (512, 512) by FSMX/FSMY: that is the FPM center
-        psf.ext_hdr['EACQ_COL'] = 512.
-        psf.ext_hdr['EACQ_ROW'] = 512.
     # Input CT
     ct_in = half_psf/unocc_psf_norm
     # Add PSF images
@@ -1086,6 +1084,25 @@ def test_psf_search_ignores_artifacts_far_from_the_fsm_position():
                                                                            psf_search_radius=None)
     assert np.allclose(pix_frame_wide, [100, 900])
     assert np.all(np.isfinite(ct_frame_wide))
+
+def test_ct_mocks_headers_locate_their_psfs():
+    """The CT mocks write EACQ_COL/EACQ_ROW and per-frame FSMX/FSMY that are consistent with the PSF positions,
+    so the header-guided PSF search finds each PSF without the brightest-pixel fallback or its warning."""
+    mock_frames = {
+        'create_ct_psfs': create_ct_psfs(50, n_psfs=5)[0],
+        'create_ct_psfs_with_mask': create_ct_psfs_with_mask(50, n_psfs=5)[0],
+        'create_ct_interp': create_ct_interp(n_radii=4, n_azimuths=3, max_angle=np.pi, fpm_x=540.3, fpm_y=498.6)[0],
+    }
+    for name, frames in mock_frames.items():
+        assert len({(frame.ext_hdr['FSMX'], frame.ext_hdr['FSMY']) for frame in frames}) == len(frames), \
+            f'{name}: frames must have distinct FSMX/FSMY'
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            pix = corethroughput.get_psf_pix(Dataset(frames))
+        # each frame holds one PSF, so the brightest-pixel search is also right
+        brightest = np.array([corgidrp.astrom.centroid_with_roi(frame.data, roi_radius=3, clip_negative=True)
+                              for frame in frames])
+        assert np.allclose(pix, brightest), name
 
 def test_psf_search_falls_back_without_acquisition_position():
     """Without EACQ_COL/EACQ_ROW (header default 0) the PSF is located at the brightest pixel, with a warning."""
