@@ -3744,7 +3744,7 @@ class PyKLIPDataset(pyKLIP_Data):
             if data.ndim != 3:
                 raise UserWarning('Requires 2D/3D data cube')
             NINTS = data.shape[0]
-            pix_scale = shead['PLTSCALE'] * 1000. # arcsec
+            pix_scale = shead['PLTSCALE'] / 1000. # arcsec
             PIXSCALE += [pix_scale] 
 
             # Get centers.
@@ -3827,7 +3827,7 @@ class PyKLIPDataset(pyKLIP_Data):
                 if data.ndim != 3:
                     raise UserWarning('Requires 2D/3D data cube')
                 NINTS = data.shape[0]
-                pix_scale = shead['PLTSCALE'] * 1000. # arcsec
+                pix_scale = shead['PLTSCALE'] / 1000. # arcsec
                 PIXSCALE += [pix_scale] 
 
                 # Get centers.
