@@ -3788,7 +3788,7 @@ class PyKLIPDataset(pyKLIP_Data):
         PIXSCALE = np.unique(np.array(PIXSCALE))
         if len(PIXSCALE) != 1:
             raise UserWarning('Some science files do not have matching pixel scales')
-        iwa_all = np.min(wvs_all) / 6.5 * 180. / np.pi * 3600. / PIXSCALE[0]  # pix
+        iwa_all = np.min(wvs_all) / 2.36 * 180. / np.pi * 3600. / PIXSCALE[0]  # pix
         owa_all = np.sum(np.array(input_all.shape[1:]) / 2.)  # pix
 
         # Recenter science images so that the star is at the center of the array.
