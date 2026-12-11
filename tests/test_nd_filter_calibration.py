@@ -17,8 +17,18 @@ import corgidrp.data as data
 from corgidrp.data import (Image, Dataset, FluxcalFactor,
     NDFilterSweetSpotDataset, NDSpectroscopy)
 import corgidrp.mocks as mocks
+import urllib
 
 here = os.path.abspath(os.path.dirname(__file__))
+
+#first look if there is an internet connection to the calspec site
+cspec_url = fluxcal.calspec_url
+skip_reason = False
+try:
+    req = urllib.request.Request(cspec_url)
+    urllib.request.urlopen(req)
+except:
+    skip_reason = True
 
 def print_fail():
     cprint(' FAIL ', "black", "on_red")
@@ -32,16 +42,25 @@ def print_pass():
 # Global variables and constants
 # ---------------------------------------------------------------------------
 BRIGHT_STARS = ['Vega']
+bright_star_name = ["alpha_lyr_stis_012.fits"]
 DIM_STARS = ['TYC 4424-1286-1',
              'GSC 02581-02323']
+dim_star_names =["1732526_stisnic_009.fits", "p330e_stiswfcnic_008.fits"]
 
 # takes a long time to run with all stars
 #BRIGHT_STARS = ['109 Vir', 'Vega', 'Eta Uma', 'Lam Lep']
 #DIM_STARS = ['TYC 4433-1800-1', 'TYC 4205-1677-1', 'TYC 4212-455-1', 'TYC 4209-1396-1',
 #            'TYC 4413-304-1', 'UCAC3 313-62260', 'BPS BS 17447-0067', 'TYC 4424-1286-1',
 #             'GSC 02581-02323', 'TYC 4207-219-1']
-calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "alpha_lyr_stis_012.fits")
-
+calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "calspec")
+#take the calspec fits files from the test_data if no internet connection
+#if skip_reason:
+all_stars_files = []
+for i, dim_name in enumerate(DIM_STARS):
+    all_stars_files.append(os.path.join(calspec_filepath, dim_star_names[i]))
+#else:
+#    all_stars_files = None
+    
 DIM_EXPTIME = 10.0
 BRIGHT_EXPTIME = 5.0
 FWHM = 3
@@ -128,8 +147,8 @@ def mock_dim_dataset_files(dim_exptime, filter_used, cal_factor, save_mocks, out
         output_path = output_path or os.getcwd()
     os.makedirs(output_path, exist_ok=True)
     dim_star_images = []
-    for star_name in DIM_STARS:
-        dim_star_flux = nd_filter_calibration.compute_expected_band_irradiance(star_name, filter_used)
+    for i, star_name in enumerate(DIM_STARS):
+        dim_star_flux = nd_filter_calibration.compute_expected_band_irradiance(os.path.join(calspec_filepath, dim_star_names[i]), filter_used)
         flux_image = mocks.create_flux_image(
             dim_star_flux, FWHM, cal_factor, filter=filter_used, fpamname="HOLE", target_name=star_name,
             fsm_x=0, fsm_y=0, exptime=dim_exptime, filedir=output_path,
@@ -176,8 +195,8 @@ def mock_bright_dataset_files(bright_exptime, filter_used, OD, cal_factor, save_
     os.makedirs(output_path, exist_ok=True)
     ND_transmission = 10 ** (-OD)
     bright_star_images = []
-    for star_name in BRIGHT_STARS:
-        bright_star_flux = nd_filter_calibration.compute_expected_band_irradiance(star_name, filter_used)
+    for i, star_name in enumerate(BRIGHT_STARS):
+        bright_star_flux = nd_filter_calibration.compute_expected_band_irradiance(os.path.join(calspec_filepath, bright_star_name[i]), filter_used)
         attenuated_flux = bright_star_flux * ND_transmission
         for dy in [-10, 0, 10]:
             for dx in [-10, 0, 10]:
@@ -273,10 +292,11 @@ def output_dir(tmp_path):
 # ---------------------------------------------------------------------------
 # Test functions using pytest
 # ---------------------------------------------------------------------------
+@pytest.mark.skipif(skip_reason, reason="there is no internet connection to the CALSPEC data site") 
 def test_compute_exp_irrad():
     print("**Testing calculation of same irradiance with star name and calspec file**")
     name_irr = nd_filter_calibration.compute_expected_band_irradiance('Vega', '3C')
-    file_irr = nd_filter_calibration.compute_expected_band_irradiance(calspec_filepath, '3C')
+    file_irr = nd_filter_calibration.compute_expected_band_irradiance(os.path.join(calspec_filepath,bright_star_name[0]), '3C')
     assert file_irr == name_irr
 
 def test_nd_filter_calibration_object_with_calspec(bright_files_cached):
@@ -286,7 +306,7 @@ def test_nd_filter_calibration_object_with_calspec(bright_files_cached):
     ds_copy[1].ext_hdr["FPAMNAME"] = 'OPEN_12'
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None, calspec_files = [calspec_filepath])[0]
+        fluxcal_factor = None, calspec_files = [os.path.join(calspec_filepath,bright_star_name[0])])[0]
     
     test_output_dir = os.path.join(os.path.dirname(__file__), "testcalib")
     os.makedirs(test_output_dir, exist_ok=True)
@@ -310,7 +330,7 @@ def test_nd_filter_calibration_object(stars_dataset_cached):
     ds_copy = copy.deepcopy(stars_dataset_cached)
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     
     test_output_dir = os.path.join(os.path.dirname(__file__), "testcalib")
     os.makedirs(test_output_dir, exist_ok=True)
@@ -346,7 +366,7 @@ def test_output_filename_convention(stars_dataset_cached):
     # Create the calibration product
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS,
-        fluxcal_factor=None
+        calspec_files = all_stars_files, fluxcal_factor=None
     )[0]
     results.save(filedir=test_output_dir)
     
@@ -361,7 +381,7 @@ def test_average_od_within_tolerance(stars_dataset_cached_bright_count):
     ds_copy, n_bright = copy.deepcopy(stars_dataset_cached_bright_count)
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     ods = results.data
     avg_od = np.mean(ods[:, 0])
     std_od = np.std(ods[:,0])
@@ -438,7 +458,7 @@ def test_nd_filter_calibration_phot_methods(stars_dataset_cached, phot_method):
     ds_copy = copy.deepcopy(stars_dataset_cached)
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, phot_method, FLUX_OR_IRR, phot_args, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     ods = results.data
     avg_od = np.mean(ods[:, 0])
     assert abs(avg_od - INPUT_OD) < OD_TEST_TOLERANCE, (
@@ -465,7 +485,7 @@ def test_multiple_nd_levels(dim_dir, output_dir, test_od):
 
     results = nd_filter_calibration.create_nd_filter_cal(
         combined_dataset, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     ods = results.data
     avg_od = np.mean(ods[:, 0])
     assert abs(avg_od - test_od) < 0.2, (
@@ -567,7 +587,7 @@ def test_aperture_radius_sensitivity(stars_dataset_cached, aper_radius):
     ds_copy = copy.deepcopy(stars_dataset_cached)
     results = nd_filter_calibration.create_nd_filter_cal(
         ds_copy, OD_RASTER_THRESHOLD, "Aperture", "irr", phot_args, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     ods = results.data
     avg_od = np.mean(ods[:, 0])
     assert abs(avg_od - INPUT_OD) < 0.3, (
@@ -612,10 +632,10 @@ def test_background_effect(tmp_path):
     
     results_no = nd_filter_calibration.create_nd_filter_cal(
         ds_no, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None)[0]
+        calspec_files = all_stars_files, fluxcal_factor = None)[0]
     results_bg = nd_filter_calibration.create_nd_filter_cal(
         ds_bg, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS,
-        fluxcal_factor = None
+        calspec_files = all_stars_files, fluxcal_factor = None
     )[0]
 
     ods_no = results_no.data
@@ -852,7 +872,7 @@ def test_fluxcal_file_generation(dim_dir, output_dir):
     
     results = nd_filter_calibration.create_nd_filter_cal(
         combined_dataset, OD_RASTER_THRESHOLD, PHOT_METHOD, FLUX_OR_IRR, PHOT_ARGS, 
-        fluxcal_factor = None)
+        calspec_files = all_stars_files, fluxcal_factor = None)
 
     # separate out the ND filter calibration and the associated abs flux calibration 
     nd_cal_file = results[0]

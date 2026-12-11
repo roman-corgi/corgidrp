@@ -1700,7 +1700,7 @@ def test_spec_flux_cal():
     assert np.array_equal(specflux_load.specflux_dq, spec_dq[0])  # DQ is integer, use exact
     
     #test the absolute spectral flux calibration
-    calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "alpha_lyr_stis_012.fits")
+    calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "calspec", "alpha_lyr_stis_012.fits")
     spec_fluxcal = steps.spec_fluxcal(spec_dataset, calspec_file = calspec_filepath)
     assert len(spec_fluxcal.specflux) == len(spec)
     assert spec_fluxcal.ext_hdr['BUNIT'] == "erg/(s * cm^2 * AA)/(photoelectron/s/bin)"
