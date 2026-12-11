@@ -96,6 +96,11 @@ def test_pc():
     # when thresh<0, exception
     with pytest.raises(PhotonCountException):
         get_pc_mean(dataset_err, T_factor=-1, niter=2)
+    # T_factor is taken from the detector_params input when T_factor is None
+    with pytest.raises(PhotonCountException):
+        get_pc_mean(dataset_err, detector_params=data.DetectorParams({'TFACTOR': -1}), niter=2)
+    # an explicit T_factor takes precedence over detector_params
+    get_pc_mean(dataset_err, detector_params=data.DetectorParams({'TFACTOR': -1}), T_factor=5, niter=2)
     # when thresh>=em_gain, exception
     with pytest.raises(Exception):
         get_pc_mean(dataset_err, T_factor=50, niter=2)
