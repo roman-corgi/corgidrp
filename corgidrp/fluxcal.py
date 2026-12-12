@@ -14,7 +14,7 @@ from photutils.background import LocalBackground
 from photutils.psf import fit_2dgaussian
 from scipy import integrate
 from corgidrp.astrom import centroid_with_roi
-from urllib.request import Request, urlopen, urlretrieve
+import urllib
 
 # Dictionary of anticipated bright and dim CASLPEC standard star names and corresponding fits names
 calspec_names= {
@@ -77,8 +77,13 @@ def get_calspec_file(star_name):
     else:
         basic_name = fits_name.split('stis')[0]+'stis'
         #to be flexible with the version of the calspec fits file, so essentially, the number in the name should not matter
-        req = Request(calspec_url)
-        list = urlopen(req).readlines()
+        try:
+            req = urllib.request.Request(calspec_url)
+            list = urllib.request.urlopen(req).readlines()
+        except urllib.error.HTTPError as e:
+            raise Exception ("cannot open calspec url", e)
+        except urllib.error.URLError as e:
+            raise Exception ("cannot open calspec url", e)
         for line in list:
             str_line = str(line)
             if basic_name in str_line: 
@@ -87,9 +92,9 @@ def get_calspec_file(star_name):
 
         fits_url = calspec_url + name
         try:
-            file_name, headers = urlretrieve(fits_url, filename =  os.path.join(calspec_dir, name))
-        except:
-            raise Exception("cannot access CALSPEC archive web page and/or download {0}".format(name))
+            file_name, headers = urllib.request.urlretrieve(fits_url, filename =  os.path.join(calspec_dir, name))
+        except Exception as e:
+            raise Exception("cannot access CALSPEC archive web page and/or download {0}".format(name), e)
     return file_name, name
 
 def get_filter_name(image):

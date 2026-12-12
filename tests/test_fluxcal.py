@@ -31,6 +31,7 @@ from astropy.modeling.models import BlackBody
 import astropy.units as u
 from termcolor import cprint
 import numpy as np
+import urllib
 
 # Suppress all warnings for all tests in this file
 # warnings.filterwarnings("ignore")
@@ -47,8 +48,16 @@ image2 = image1.copy()
 image1.filename = "cgi_0000000000000090526_20240101t1200000_l4_.fits"
 image2.filename = "cgi_0000000000000090527_20240101t1201000_l4_.fits"
 dataset=Dataset([image1, image2])
-calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "alpha_lyr_stis_012.fits")
+calspec_filepath = os.path.join(os.path.dirname(__file__), "test_data", "calspec", "alpha_lyr_stis_012.fits")
 
+#first look if there is an internet connection to the calspec site
+cspec_url = fluxcal.calspec_url
+skip_reason = False
+try:
+    req = urllib.request.Request(cspec_url)
+    urllib.request.urlopen(req)
+except:
+    skip_reason = True
 
 def print_fail():
     cprint(' FAIL ', "black", "on_red")
@@ -91,7 +100,8 @@ def test_flux_calc():
     band_flux = fluxcal.calculate_band_flux(transmission, calspec_flux, wave)
     eff_lambda = fluxcal.calculate_effective_lambda(transmission, calspec_flux, wave)
     assert eff_lambda == pytest.approx((wave[0]+wave[-1])/2., 3)
-    
+
+@pytest.mark.skipif(skip_reason, reason="there is no internet connection to the CALSPEC data site")    
 def test_colorcor():
     """
     test that the pivot reference wavelengths is close to the center of the bandpass
@@ -126,7 +136,8 @@ def test_colorcor():
     assert "1732526_stisnic_009.fits" in str(output_dataset[0].ext_hdr['HISTORY'])
     assert output_dataset[0].ext_hdr['LAM_REF'] == lambda_piv
     assert output_dataset[0].ext_hdr['COL_COR'] == pytest.approx(1,1e-2) 
-    
+
+@pytest.mark.skipif(skip_reason, reason="there is no internet connection to the CALSPEC data site")
 def test_calspec_download():
     """
     test the download of a calspec fits file
