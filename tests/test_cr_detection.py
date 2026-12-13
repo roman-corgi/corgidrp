@@ -5,7 +5,7 @@ import corgidrp.data as data
 import corgidrp.mocks as mocks
 from corgidrp.mocks import get_pol_image_centers
 from corgidrp.l1_to_l2a import detect_cosmic_rays, remove_sat_images
-from corgidrp.detector import find_plateaus, calc_sat_fwc
+from corgidrp.detector import find_plateaus, calc_sat_fwc, cr_tail_length
 from corgidrp.data import Image, Dataset
 from corgidrp.spec import read_cent_wave
 
@@ -1192,6 +1192,70 @@ def test_cosm_thresh():
     assert not (np.array_equal(dataset_masked1[0].dq, check_mask))
     # all others caught
     assert (np.array_equal(dataset_masked1[0].dq[6:, :6], check_mask[6:, :6]))
+
+def _repeated_frames(gain=480., nframes=5):
+    """Five frames of the same bright static source (a point spread function) with read noise, in DN."""
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[:100, :100]
+    scene = 3000. * np.exp(-((yy - 50) ** 2 + (xx - 30) ** 2) / 8.)
+    frames = []
+    for _ in range(nframes):
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        frame = Image(scene + rng.normal(0, 15., scene.shape), pri_hdr=prihdr, ext_hdr=exthdr)
+        frame.ext_hdr['EMGAIN_C'] = gain
+        frame.ext_hdr['EMGAIN_A'] = gain
+        frames.append(frame)
+    return Dataset(frames)
+
+
+def test_cr_tail_length():
+    """The model tail grows with the row charge and as the threshold is lowered."""
+    assert cr_tail_length(0) == 0
+    assert cr_tail_length(1e3) < cr_tail_length(1e4) < cr_tail_length(1e5)
+    assert cr_tail_length(1e4, 50) <= cr_tail_length(1e4, 20) <= cr_tail_length(1e4, 5)
+    assert cr_tail_length(10 ** 4.393, 20) == 17   # a table entry
+
+
+def test_temporal_detection_model_masking():
+    """A cosmic ray on top of a bright static source is found and masked with its tail on every row;
+    the static source itself is not flagged."""
+    dataset = _repeated_frames()
+    dataset[2].data[49:52, 28:33] += 9000.
+    out = detect_cosmic_rays(dataset, detector_params, k_gain, cr_detection='temporal', cr_masking='model')
+    dq = out[2].dq & 128
+    tail = cr_tail_length(5 * 9000.)
+    assert (dq[49:52, 28:33 + tail] == 128).all()
+    assert not dq[[47, 53]].any()                  # grown by one pixel only
+    for i in (0, 1, 3, 4):
+        assert (out[i].dq & 128).sum() == 0
+
+
+def test_temporal_detection_fixed_masking():
+    """With cr_masking='fixed', a cosm_box box around the brightest pixel and a cosm_tail tail per row."""
+    dataset = _repeated_frames()
+    dataset[2].data[49:52, 28:33] += 9000.
+    out = detect_cosmic_rays(dataset, detector_params, k_gain, cr_detection='temporal', cr_masking='fixed',
+                             cosm_box=3, cosm_tail=5)
+    dq = out[2].dq & 128
+    assert (dq[49:52, 28:38] == 128).all()
+    assert dq[[47, 53], 25:36].any()               # box of 3 pixels around the brightest pixel (row 49 to 51)
+    assert not dq[49:52, 39:].any()
+
+
+def test_threshold_detection_model_masking():
+    """With cr_detection='threshold' and cr_masking='model', the plateau is masked with the model tail
+    and no cosm_box box."""
+    image = np.zeros((20, 200))
+    image[8, 10:14] = 0.99 * fwcem / 8.7
+    prihdr, exthdr = mocks.create_default_L1_headers()
+    frame = Image(image, pri_hdr=prihdr, ext_hdr=exthdr)
+    frame.ext_hdr['EMGAIN_C'] = 1000.
+    frame.ext_hdr['EMGAIN_A'] = 1000.
+    out = detect_cosmic_rays(Dataset([frame]), detector_params, k_gain, cosm_filter=2, cr_masking='model')
+    dq = out[0].dq & 128
+    assert (dq[8, 10:30] == 128).all()
+    assert not dq[[5, 6, 10, 11]].any()
+
 
 if __name__ == "__main__":
     test_median_filter_mode()

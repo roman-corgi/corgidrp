@@ -1,5 +1,5 @@
 # A file that holds the functions that transmogrify l1 data to l2a data
-from corgidrp.detector import get_relgains, slice_section, detector_areas, flag_cosmics, calc_sat_fwc, imaging_slice, imaging_area_geom
+from corgidrp.detector import get_relgains, slice_section, detector_areas, flag_cosmics, calc_sat_fwc, imaging_slice, imaging_area_geom, cr_noise_map, detect_cosmics_temporal, mask_cosmics_model, mask_cosmics_fixed
 import re
 import numpy as np
 from scipy.ndimage import median_filter, label
@@ -175,7 +175,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                        platescale=0.0218, pol_beams_sep_diam=7.5, 
                        pol_beams_alignment_angle_wp1=0, pol_beams_alignment_angle_wp2=45, coronagraph_iwa_radius=None,
                        median_filter_mode=0, cosm_thresh=0.95, 
-                       median_filter_size=(10,10), median_filter_histogram_nbins=21):
+                       median_filter_size=(10,10), median_filter_histogram_nbins=21,
+                       cr_detection='threshold', cr_masking='fixed', cr_tail_threshold_dn=20):
     """
     Detects cosmic rays in a given dataset. Updates the DQ to reflect the pixels that are affected.
 
@@ -257,6 +258,16 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
         median_filter_histogram_nbins (int):
             Number of bins to use when making a histogram of the input frame minus the median-filtered frame to determine where the first local minimum above the background peak is. That local minimum 
             is then used as a threshold above which to flag cosmic rays when median_filter_mode > 0.
+        cr_detection (str): how cosmic rays are found. 'threshold' (default) is the plateau search set by the
+            keywords above. 'temporal' finds positive outliers from the median of the frames with the same
+            configuration (_cr_detect_temporal); it also works inside the dark hole and the inner working angle,
+            and ignores the threshold, median_filter_* and coronagraph geometry keywords.
+        cr_masking (str): what is masked around each detected cosmic ray. 'fixed' (default) masks a box of
+            cosm_box pixels and a tail of cosm_tail pixels. 'model' masks the cosmic ray grown by one pixel and,
+            on every row, the serial tail length that the empirical model gives for that row's charge
+            (detector.mask_cosmics_model); cosm_box and cosm_tail are then ignored.
+        cr_tail_threshold_dn (float): with cr_masking='model', the tail is masked until its expected mean
+            excess drops below this (DN). Defaults to 20.
             
 
 
@@ -343,9 +354,22 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
     # and can't handle different 'FWC_EM's for different frames.
     m2 = np.zeros_like(crmasked_cube)
 
+    if cr_detection not in ('threshold', 'temporal') or cr_masking not in ('fixed', 'model'):
+        raise ValueError("cr_detection must be 'threshold' or 'temporal', and cr_masking 'fixed' or 'model'.")
+    if cr_detection == 'temporal':
+        for i, core, residual in _cr_detect_temporal(crmasked_dataset, emgain_arr, kgain, oversat_frames, detector_regions):
+            if cr_masking == 'model':
+                m2[i] = mask_cosmics_model(core, residual, cr_tail_threshold_dn) * cr_dqval
+            else:
+                tail = 0 if emgain_arr[i] == 1 else (int(np.round(emgain_arr[i] * cosm_tail_auto_factor))
+                                                     if cosm_tail == 'auto' else cosm_tail)
+                m2[i] = mask_cosmics_fixed(core, residual, cosm_box, tail) * cr_dqval
+
+    # with cr_masking='model' the plateau search below only detects (no box, no tail); the model mask is added after it
+    box_i = cosm_box if cr_masking == 'fixed' else 0
     print_once_done = False #for printing message about cosm_tail for EM gain = 1 only one time
     for i in range(len(crmasked_cube)):
-        if i in oversat_frames:
+        if i in oversat_frames or cr_detection == 'temporal':
             continue
         try: # use measured gain if available
             emgain = frame.ext_hdr['EMGAIN_M']
@@ -364,6 +388,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 print_once_done = True
         else:
             cosm_tail_i = cosm_tail
+        if cr_masking == 'model':
+            cosm_tail_i = 0
 
         curr_frame = crmasked_dataset.frames[i]
         arrtype = curr_frame.ext_hdr['ARRTYPE']
@@ -515,7 +541,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                                 sat_thresh=cosm_thresh, 
                                 plat_thresh=plat_thresh, 
                                 cosm_filter=cosm_filter, 
-                                cosm_box=cosm_box,
+                                cosm_box=box_i,
                                 cosm_tail=0, #these are non-saturating cosmic rays being caught here, so no tails 
                                 mode=mode,
                                 detector_regions=detector_regions,
@@ -530,26 +556,74 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                             sat_thresh=cosm_thresh,
                             plat_thresh=plat_thresh,
                             cosm_filter=cosm_filter,
-                            cosm_box=cosm_box,
+                            cosm_box=box_i,
                             cosm_tail=cosm_tail_i,
                             mode=mode,
                             detector_regions=detector_regions,
                             arrtype=arrtype
                             ) * cr_dqval
+        if cr_masking == 'model':
+            m2[i] = mask_cosmics_model(m2[i] > 0, flag_cr_input, cr_tail_threshold_dn) * cr_dqval
         # add in record of cosmic ray threshold; used in calibrate_darks_lsq() if available
         crmasked_dataset[i].ext_hdr['HISTORY'] = 'Cosmic ray threshold of {0} DN used.'.format(cosm_sat_fwc)
     # add the two masks to the all_dq mask
     new_all_dq = np.bitwise_or(crmasked_dataset.all_dq, m1)
     new_all_dq =  np.bitwise_or(new_all_dq, m2.astype(int))
 
-    history_msg = ("Cosmic ray mask created with median_filter_mode = {0}. "
-                   "Used detector parameters from {1}"
-                   "with hash {2}").format(median_filter_mode, detector_params.filename, detector_params.get_hash())
+    history_msg = ("Cosmic ray mask created with cr_detection = {0}, cr_masking = {1}, median_filter_mode = {2}. "
+                   "Used detector parameters from {3}"
+                   "with hash {4}").format(cr_detection, cr_masking, median_filter_mode,
+                                           detector_params.filename, detector_params.get_hash())
 
     # update the output dataset with this new dark subtracted data and update the history
     crmasked_dataset.update_after_processing_step(history_msg, new_all_dq=new_all_dq)
 
     return crmasked_dataset
+
+def _cr_detect_temporal(dataset, emgain_arr, kgain, skip_frames, detector_regions):
+    """Cosmic rays as outliers in time, for detect_cosmic_rays(cr_detection='temporal').
+
+    Frames with the same configuration are median-combined into a static scene (point spread function,
+    speckles, satellite spots, hot pixels), which is subtracted before detector.detect_cosmics_temporal.
+    Groups of fewer than 3 frames use a 9x9 spatial median of each frame instead. Full frames are searched
+    in the image area only; the returned maps extend to the right edge of the frame so that a masked tail
+    can run into the serial overscan.
+
+    Yields:
+        tuple: (frame index, boolean map of the cosmic-ray pixels, frame minus scene in DN), both frame sized.
+    """
+    keys = ['EXPTIME', 'EMGAIN_C', 'CFAMNAME', 'FPAMNAME', 'LSAMNAME', 'DPAMNAME', 'SPBAL', 'ISHOWFSC', 'SATSPOTS']
+    groups = {}
+    for i, frame in enumerate(dataset.frames):
+        if i not in skip_frames:
+            key = tuple(str(frame.ext_hdr.get(k)) for k in keys) + (frame.data.shape,)
+            groups.setdefault(key, []).append(i)
+    for indices in groups.values():
+        shape = dataset.frames[indices[0]].data.shape
+        regions = detector_regions.get(dataset.frames[indices[0]].ext_hdr.get('ARRTYPE', 'SCI'))
+        if regions is not None and shape == (regions['frame_rows'], regions['frame_cols']):
+            (row0, col0), n_rows, n_cols = regions['image']['r0c0'], regions['image']['rows'], regions['image']['cols']
+        else:  # already an image-area cutout
+            (row0, col0), (n_rows, n_cols) = (0, 0), shape
+        frames = np.array([dataset.frames[i].data[row0:row0 + n_rows, col0:] for i in indices], dtype=float)
+        if len(indices) >= 3:
+            scenes = [np.nanmedian(frames, axis=0)] * len(indices)
+        else:
+            warnings.warn("cr_detection='temporal': only {0} frame(s) with this configuration; "
+                          "using a 9x9 spatial median as the scene.".format(len(indices)))
+            scenes = [median_filter(np.nan_to_num(f), size=9) for f in frames]
+        for frame, scene, i in zip(frames, scenes, indices):
+            residual = frame - scene
+            residual -= np.nanmedian(residual[:, :n_cols])
+            noise = np.full(residual.shape, np.inf)  # no detections right of the image area
+            noise[:, :n_cols] = cr_noise_map(scene[:, :n_cols] - np.nanmedian(scene[:, :n_cols]),
+                                             residual[:, :n_cols], emgain_arr[i], kgain)
+            core = np.zeros(shape, bool)
+            residual_frame = np.zeros(shape)
+            core[row0:row0 + n_rows, col0:] = detect_cosmics_temporal(residual, noise, emgain_arr[i], kgain)
+            residual_frame[row0:row0 + n_rows, col0:] = residual
+            yield i, core, residual_frame
+
 
 def correct_nonlinearity(input_dataset, non_lin_correction, threshold=np.inf):
     """
