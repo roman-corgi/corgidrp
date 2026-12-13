@@ -1257,6 +1257,22 @@ def test_threshold_detection_model_masking():
     assert not dq[[5, 6, 10, 11]].any()
 
 
+def test_auto_tail_per_frame_gain():
+    """With cosm_tail='auto', each frame's tail follows its own EM gain, not another frame's."""
+    frames = []
+    for gain in (100., 1000.):
+        image = np.zeros((20, 200))
+        image[8, 10:14] = 0.99 * fwcem / 8.7
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        frame = Image(image, pri_hdr=prihdr, ext_hdr=exthdr)
+        frame.ext_hdr['EMGAIN_C'] = gain
+        frame.ext_hdr['EMGAIN_A'] = gain
+        frames.append(frame)
+    out = detect_cosmic_rays(Dataset(frames), detector_params, k_gain, cosm_filter=2, cosm_box=0)
+    n_masked = [(frame.dq[8] & 128 > 0).sum() for frame in out]
+    assert n_masked[1] - n_masked[0] == 40 - 4    # tails of 0.04 * gain = 40 and 4 pixels
+
+
 if __name__ == "__main__":
     test_median_filter_mode()
     test_cosm_tail_auto()

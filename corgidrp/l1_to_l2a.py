@@ -371,23 +371,19 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
     for i in range(len(crmasked_cube)):
         if i in oversat_frames or cr_detection == 'temporal':
             continue
-        try: # use measured gain if available
-            emgain = frame.ext_hdr['EMGAIN_M']
-        except:
-            if frame.ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
-                emgain = frame.ext_hdr['EMGAIN_A']
-            else: # otherwise use commanded EM gain
-                emgain = frame.ext_hdr['EMGAIN_C']
+        emgain = emgain_arr[i]  # this frame's gain (measured, else applied, else commanded), from above
         if cosm_tail == 'auto':
-            cosm_tail = int(np.round(emgain * cosm_tail_auto_factor)) 
+            cosm_tail_frame = int(np.round(emgain * cosm_tail_auto_factor))  # per frame; keep cosm_tail as 'auto'
+        else:
+            cosm_tail_frame = cosm_tail
         if emgain == 1:
             cosm_tail_i = 0
             # warn user of potential overriding of cosm_tail choice in EM gain = 1 case
-            if cosm_tail != 0 and not print_once_done:
+            if cosm_tail_frame != 0 and not print_once_done:
                 print("cosm_tail set to 0 for at least frame since cosmic tails only occur for EM gain > 1.")
                 print_once_done = True
         else:
-            cosm_tail_i = cosm_tail
+            cosm_tail_i = cosm_tail_frame
         if cr_masking == 'model':
             cosm_tail_i = 0
 
