@@ -158,9 +158,16 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
         else:
             raise ValueError("Photometry method must be either Aperture or Gaussian.")
     
-    fluxFac.data[0] = np.mean(cal_values)
-    fluxFac.err[0] = np.sqrt(np.sum(np.square(err_values))/len(err_values))
-    return fluxFac
+    mean_cal_val = np.mean(cal_values)
+    err_mean = np.sqrt(np.mean(np.square(err_values))/len(err_values))
+    new_fluxFac = FluxcalFactor(
+        mean_cal_val,
+        err=err_mean,
+        pri_hdr=entry.pri_hdr,
+        ext_hdr=entry.ext_hdr,
+        input_dataset=dim_stars_dataset
+    )
+    return new_fluxFac
 
 
 # =============================================================================
