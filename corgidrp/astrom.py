@@ -1203,8 +1203,9 @@ def format_distortion_inputs(input_dataset, source_matches, position_error=None)
     ''' Function that formats the input data for the distortion map computation * must be run before compute_distortion *
     
     Args:
-        input_dataset (corgidrp.data.dataset): corgidrp dataset object with images to compute the distortion from
-        source_matches (list of astropy.table.Table() objects): List of length N for N frames in the input dataset. Tables must columns 'x','y','RA','DEC' as pixel locations and corresponding sky positons
+        # input_dataset (corgidrp.data.dataset): corgidrp dataset object with images to compute the distortion from
+        input_dataset(s) (corgidrp.data.Dataset or list of corgidrp.data.Datasets): corgidrp dataset object(s) with images to compute the distortion from.
+        source_matches (list of astropy.table.Table() objects): Table (or tables) of length N for N frames in the input dataset. Tables must columns 'x','y','RA','DEC' as pixel locations and corresponding sky positons
         # ref_star_pos (list of astropy.table.Table() objects): List of length N for N frames. Tables must have column names 'x', 'y', 'RA', 'DEC' for the position of the reference position to compute pairs with
         position_error (NoneType or float): If given, the uniform error [pixels] assumed for the offset between pairs of stars in both x and y;
                         must be positive. If None, the errors of the PSF fits of measure_offset are used
@@ -1216,6 +1217,19 @@ def format_distortion_inputs(input_dataset, source_matches, position_error=None)
             first, from the matched catalogue positions
         errs (np.array): 2D array of the (x_err, y_err) error in the measured pixel positions
     '''
+    # check if input dataset is for one visit, or is a list of corgidrp Datasets
+    if type(input_dataset) == list:
+        # This is for multiple visits
+        n_visits = len(input_dataset)
+        # Check that the number of visits is consistent for input_dataset and source_matches
+        if len(source_matches) != n_visits:
+            raise ValueError("You are trying to input data from multiple visits: length of input_dataset must equal length of source_matches")
+    else:
+        n_visits = 1
+        input_dataset = [input_dataset]
+        source_matches = [source_matches]
+        position_error = [position_error]
+
     if position_error is not None and not position_error > 0:
         raise ValueError("format_distortion_inputs: position_error must be positive or None, not {0}".format(position_error))
 
@@ -1225,57 +1239,62 @@ def format_distortion_inputs(input_dataset, source_matches, position_error=None)
     firstxs, firstys = np.array([]), np.array([])
     seps, pas = np.array([]), np.array([])
 
-    ## Loop over every frame in the dataset
-    for frame_ind in range(len(input_dataset)):
-        input_image = input_dataset[frame_ind].data
+    ## Loop through each visit
+    for visit_num in range(n_visits):
+        dataset = input_dataset[visit_num]
+        matches = source_matches[visit_num]
 
-        skycoords = SkyCoord(ra= source_matches[frame_ind]['RA'], dec= source_matches[frame_ind]['DEC'], unit='deg', frame='icrs')
-        # compute combinations of all pairs of stars
-        combos = list(compute_combinations(range(len(source_matches[frame_ind])), r=2))
-        # pair_ind = 1
-        # while pair_ind < len(source_matches[frame_ind]):    # compare the first source with all others
-        for pair_ind in combos: # restrict to using only the first ~200 combinations
-        # for pair_ind in combo_list:
-            # get the pixel offset
-            star1 = source_matches[frame_ind][pair_ind[0]]  
-            star2 = source_matches[frame_ind][pair_ind[1]]
-    
-            x_guess = star2['x'] - star1['x']
-            y_guess = star2['y'] - star1['y']
+        ## Loop over every frame in the dataset
+        for frame_ind in range(len(dataset)):
+            input_image = dataset[frame_ind].data
+
+            skycoords = SkyCoord(ra= matches[frame_ind]['RA'], dec= matches[frame_ind]['DEC'], unit='deg', frame='icrs')
+            # compute combinations of all pairs of stars
+            combos = list(compute_combinations(range(len(matches[frame_ind])), r=2))
+            # pair_ind = 1
+            # while pair_ind < len(source_matches[frame_ind]):    # compare the first source with all others
+            for pair_ind in combos: # restrict to using only the first ~200 combinations
+            # for pair_ind in combo_list:
+                # get the pixel offset
+                star1 = matches[frame_ind][pair_ind[0]]  
+                star2 = matches[frame_ind][pair_ind[1]]
         
-            (dx, dy), (xfit_err, yfit_err, _) = measure_offset(input_image, star2['x'], star2['y'], x_guess, y_guess, guessflux=10000)
-    
-            # get the true sky offset [mas]
-            true1 = skycoords[pair_ind[0]]  
-            true2 = skycoords[pair_ind[1]]
-        
-            # get true sky separation and position angle
-            true_sep = true1.separation(true2).mas
-            true_pa = true1.position_angle(true2).deg
+                x_guess = star2['x'] - star1['x']
+                y_guess = star2['y'] - star1['y']
             
-            dxs = np.append(dxs, dx)
-            dys = np.append(dys, dy)
-            firstxs = np.append(firstxs, star1['x'])
-            firstys = np.append(firstys, star1['y'])
-            seps = np.append(seps, true_sep)
-            pas = np.append(pas, true_pa)
+                (dx, dy), (xfit_err, yfit_err, _) = measure_offset(input_image, star2['x'], star2['y'], x_guess, y_guess, guessflux=input_image[int(star1['y']), int(star1['x'])])
+        
+                # get the true sky offset [mas]
+                true1 = skycoords[pair_ind[0]]  
+                true2 = skycoords[pair_ind[1]]
+            
+                # get true sky separation and position angle
+                true_sep = true1.separation(true2).mas
+                true_pa = true1.position_angle(true2).deg
+                
+                dxs = np.append(dxs, dx)
+                dys = np.append(dys, dy)
+                firstxs = np.append(firstxs, star1['x'])
+                firstys = np.append(firstys, star1['y'])
+                seps = np.append(seps, true_sep)
+                pas = np.append(pas, true_pa)
+        
+                if type(position_error) == type(None):
+                    xerrs = np.append(xerrs, xfit_err)
+                    yerrs = np.append(yerrs, yfit_err)
+                else:
+                    xerrs = np.append(xerrs, position_error)
+                    yerrs = np.append(yerrs, position_error)
     
-            if type(position_error) == type(None):
-                xerrs = np.append(xerrs, xfit_err)
-                yerrs = np.append(yerrs, yfit_err)
-            else:
-                xerrs = np.append(xerrs, position_error)
-                yerrs = np.append(yerrs, position_error)
-   
-    # measure_offset can return infinite (or zero) errors, which would remove those pairs from the fit or let them dominate it
-    if position_error is None:
-        bad = ~(np.isfinite(xerrs) & np.isfinite(yerrs) & (xerrs > 0) & (yerrs > 0))
-        if np.all(bad):
-            warnings.warn("measure_offset gave no usable errors for any star pair, so the distortion is fitted with "
-                          "uniform weights; set position_error to choose them")
-            xerrs, yerrs = np.ones_like(xerrs), np.ones_like(yerrs)
-        elif np.any(bad):
-            xerrs[bad], yerrs[bad] = np.median(xerrs[~bad]), np.median(yerrs[~bad])
+        # measure_offset can return infinite (or zero) errors, which would remove those pairs from the fit or let them dominate it
+        if position_error is None:
+            bad = ~(np.isfinite(xerrs) & np.isfinite(yerrs) & (xerrs > 0) & (yerrs > 0))
+            if np.all(bad):
+                warnings.warn("measure_offset gave no usable errors for any star pair, so the distortion is fitted with "
+                            "uniform weights; set position_error to choose them")
+                xerrs, yerrs = np.ones_like(xerrs), np.ones_like(yerrs)
+            elif np.any(bad):
+                xerrs[bad], yerrs[bad] = np.median(xerrs[~bad]), np.median(yerrs[~bad])
 
     # join arrays and reshape to (1, 2, N)
     offsets = np.array([dxs, dys])
@@ -1397,7 +1416,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
                           frames_to_combine=False, find_distortion=False, fitorder=3, position_error=None, initial_dist_guess=None, 
                           pa_tolerance=0.1, keywords_to_split_dataset_by=None, pointing_tolerance=0.5, fsm_tolerance=5.,
                           match_radius=2., max_pointing_offset=10., northangle_tol=2., min_match_fraction=0.25, match_method='auto', min_matches=4,
-                          clip_sigma=5., clip_max_iterations=10):
+                          clip_sigma=5., clip_max_iterations=10, visits=1):
     """
     Perform the boresight calibration of a dataset.
     
@@ -1442,6 +1461,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             residuals are rejected and the fit is repeated; None keeps all pairs (see compute_distortion) (Default: 5)
         clip_max_iterations (int, optional): Distortion fit only. Largest number of times the pairs are selected and the distortion fit
             repeated (Default: 10)
+        visits (int or list, optional): Distortion fit only. List of other visit datasets (type corgidrp.data.Dataset) to be included in distortion solution
 
     Returns:
         corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing image center coords in (RA,DEC), platescale, and north angle
