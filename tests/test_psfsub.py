@@ -443,8 +443,11 @@ def test_psf_sub_ADI():
     
     frame = result[0]
 
-    # Result should match analytical result for first KL mode       
-    if np.nanmax(np.abs(frame.data[0] - analytical_result)) > 1e-6:
+    mask = create_circular_mask(frame.data.shape[-2:],r=iwa_pix,center=(frame.ext_hdr['STARLOCX'],frame.ext_hdr['STARLOCY']))
+    masked_frame = np.where(mask,np.nan,frame.data[0])
+
+    # Result should match analytical result outside of the IWA for first KL mode
+    if np.nanmax(np.abs(masked_frame - analytical_result)) > 1e-6:
         raise Exception(f"Difference between ADI result and analytical result is greater than 1e-6.")
 
     # Check expected data shape
