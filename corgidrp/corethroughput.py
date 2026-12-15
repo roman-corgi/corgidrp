@@ -1,6 +1,7 @@
 import os
+import warnings
 import numpy as np
-from scipy.ndimage import shift as ndi_shift
+from scipy.ndimage import shift as ndi_shift, median_filter, uniform_filter
 from astropy.time import Time
 from astropy.io import fits, ascii
 
@@ -93,26 +94,63 @@ def di_over_pil_transmission(
 def get_psf_pix(
     dataset,
     roi_radius=3,
+    search_radius=5,
+    platescale=21.8,
     ):
-    """ Estimate the PSF positions of a set of PSF images. 
- 
+    """ Estimate the PSF positions of a set of PSF images.
+
+    The PSF is searched for within search_radius pixels of the position expected from the
+    frame's EXCAM acquisition position (EACQ_COL, EACQ_ROW: the FPM center) and its FSM offset
+    (FSMX, FSMY, in mas). A search over the whole frame can lock onto a hot pixel or a
+    cosmic-ray residual when the PSF is faint, e.g. heavily occulted near the inner working
+    angle. If those header values are missing or unset (EACQ_COL = EACQ_ROW = 0), or if
+    search_radius is None or <= 0, the brightest pixel in the frame is used, as before.
+    The centroid is the flux-weighted mean in a box of half-size roi_radius about the peak,
+    with negative pixels given zero weight.
+
     Args:
       dataset (corgidrp.data.Dataset): a collection of off-axis PSFs.
       roi_radius (int or float): Half-size of the box around the peak,
         in pixels. Adjust based on desired λ/D.
+      search_radius (int or float or None): Radius in pixels about the expected PSF position
+        within which the peak is searched for. None or <= 0 searches the whole frame.
+      platescale (float): EXCAM plate scale in mas/pixel, to convert FSMX/FSMY to pixels.
 
     Returns:
       Array of pair of values with PSFs position in (fractional) EXCAM pixels
       with respect to the pixel (0,0) in the PSF images
     """
     psf_pix = []
+    n_fallback = 0
     for psf in dataset:
-        psf_pix += [astrom.centroid_with_roi(psf.data,roi_radius=roi_radius)]
+        guess = None
+        if search_radius is not None and search_radius > 0:
+            hdr = psf.ext_hdr
+            values = [hdr.get(key) for key in ('EACQ_COL', 'EACQ_ROW', 'FSMX', 'FSMY')]
+            if (all(isinstance(value, (int, float)) and np.isfinite(value) for value in values)
+                    and not (values[0] == 0 and values[1] == 0)):
+                expected_x = values[0] + values[2] / platescale
+                expected_y = values[1] + values[3] / platescale
+                yy, xx = np.indices(psf.data.shape)
+                window = np.hypot(xx - expected_x, yy - expected_y) <= search_radius
+                if np.any(np.isfinite(psf.data[window])):
+                    peak_y, peak_x = np.unravel_index(np.nanargmax(np.where(window, psf.data, np.nan)),
+                                                      psf.data.shape)
+                    guess = (peak_x, peak_y)
+            if guess is None:
+                n_fallback += 1
+        psf_pix += [astrom.centroid_with_roi(psf.data, roi_radius=roi_radius,
+                                             centering_initial_guess=guess, clip_negative=True)]
+    if n_fallback:
+        warnings.warn(f'{n_fallback} of {len(dataset)} PSF frames lack a valid EACQ_COL/EACQ_ROW and FSMX/FSMY '
+                      'position; their PSF was located at the brightest pixel in the frame.')
     return np.array(psf_pix)
 
 def get_psf_ct(
     dataset,
     unocc_psf_norm=1,
+    psf_pix=None,
+    core_radius=7,
     ):
     """ Estimate the core throughput of a set of PSF images.
 
@@ -135,13 +173,27 @@ def get_psf_ct(
       unocc_psf_norm (float): sum of the 2-d array corresponding to the
         unocculted psf. Default: off-axis PSF are normalized to the unocculted
         PSF already. That is, unocc_psf_norm equals 1.
+      psf_pix (array or None): PSF positions (x, y) in EXCAM pixels, one per frame, e.g. from
+        get_psf_pix. If given, the peak and the pixels above half of it are taken only within
+        core_radius pixels of each position, so hot pixels or cosmic-ray residuals elsewhere in the
+        frame are not counted. If None, the whole frame is used.
+      core_radius (int or float): Radius in pixels about each PSF position for the core when
+        psf_pix is given.
 
     Returns:
       Array of core throughput values between 0 and 1.
     """
     psf_ct = []
-    for psf in dataset:
-        psf_ct += [psf.data[psf.data >= psf.data.max()/2].sum()/unocc_psf_norm]
+    for i_psf, psf in enumerate(dataset):
+        data = psf.data
+        if psf_pix is None:
+            near = np.ones(data.shape, dtype=bool)
+        else:
+            yy, xx = np.indices(data.shape)
+            near = np.hypot(xx - psf_pix[i_psf][0], yy - psf_pix[i_psf][1]) <= core_radius
+        # NaN-safe: NaN pixels (e.g. from bad-pixel removal) are ignored
+        peak = np.nanmax(np.where(near, data, np.nan))
+        psf_ct += [np.nansum(data[near & (data >= peak/2)])/unocc_psf_norm]
     psf_ct = np.array(psf_ct, dtype=float)
 
     return psf_ct
@@ -150,6 +202,10 @@ def estimate_psf_pix_and_ct(
     dataset_in,
     roi_radius=3,
     cfam_version=0,
+    psf_search_radius=5,
+    platescale=21.8,
+    core_radius=7,
+    pupil_radius=200,
     ):
     """
     1090881 - Given a core throughput dataset consisting of M clean frames
@@ -169,6 +225,15 @@ def estimate_psf_pix_and_ct(
         in pixels. Adjust based on desired λ/D.
       cfam_version (int): version number of the filters (CFAM, pupil, imaging
         lens).
+      psf_search_radius (int or float or None): Radius in pixels about the PSF position expected
+        from EACQ_COL/EACQ_ROW and FSMX/FSMY within which the PSF is searched for (see
+        get_psf_pix). None or <= 0 searches the whole frame.
+      platescale (float): EXCAM plate scale in mas/pixel, to convert FSMX/FSMY to pixels.
+      core_radius (int or float): Radius in pixels about each PSF position within which the core
+        (pixels above half the peak) is measured (see get_psf_ct).
+      pupil_radius (int or float or None): Radius in pixels of the aperture about the center of
+        each pupil image within which the unocculted flux is summed, which excludes background
+        residuals over the rest of the frame. None or <= 0 sums the whole frame.
 
     Returns:
       psf_pix (array): Array with PSF's pixel positions. Units: EXCAM pixels
@@ -207,8 +272,17 @@ def estimate_psf_pix_and_ct(
     # mean combine the total values (photo-electrons/sec) of the pupil images
     unocc_psf_norm = 0
     for frame in pupil_img_frames:
+        if pupil_radius is not None and pupil_radius > 0:
+            # aperture about the geometric center of the smoothed pupil footprint; the median filter
+            # keeps isolated bright pixels (hot pixels, cosmic rays) from setting the threshold
+            smoothed = uniform_filter(median_filter(np.nan_to_num(frame.data), size=5), size=9)
+            rows, cols = np.nonzero(smoothed > 0.1 * smoothed.max())
+            yy, xx = np.indices(frame.data.shape)
+            in_aperture = np.hypot(yy - rows.mean(), xx - cols.mean()) <= pupil_radius
+        else:
+            in_aperture = np.ones(frame.data.shape, dtype=bool)
         # prevent NaNs from corrupting the entire pupil image value
-        unocc_psf_norm += np.nansum(frame.data)
+        unocc_psf_norm += np.nansum(frame.data[in_aperture])
     unocc_psf_norm /= len(pupil_img_frames)
     # Transform pupil counts into direct imaging counts. Recall all frames have
     # the same cfam filter or an Exception is raised
@@ -227,11 +301,15 @@ def estimate_psf_pix_and_ct(
     # find the PSF positions of the off-axis PSFs
     psf_pix = get_psf_pix(
         dataset_offaxis,
-        roi_radius=roi_radius)
+        roi_radius=roi_radius,
+        search_radius=psf_search_radius,
+        platescale=platescale)
     # find the PSF corethroughput of the off-axis PSFs
     psf_ct = get_psf_ct(
         dataset_offaxis,
-        unocc_psf_norm = unocc_psf_norm)
+        unocc_psf_norm = unocc_psf_norm,
+        psf_pix=psf_pix,
+        core_radius=core_radius)
     # same number of estimates. One per PSF
     if len(psf_pix) != len(psf_ct) or len(psf_pix) != len(dataset_offaxis):
         raise Exception('PSF positions and CT values are inconsistent')
@@ -446,7 +524,11 @@ def generate_ct_cal(
     cfam_version=0,
     spline_order=3,
     combine_frames=False,
-    fsm_tolerance=5.
+    fsm_tolerance=5.,
+    psf_search_radius=5,
+    platescale=21.8,
+    core_radius=7,
+    pupil_radius=200,
     ):
     """
     Generate the elements needed to create a core throughput calibration file.
@@ -475,6 +557,15 @@ def generate_ct_cal(
         pupil images are unaffected.
       fsm_tolerance (float): Maximum gap [mas] between FSMX/FSMY values that are
         still combined as one dither position when combine_frames is True. Default 5.
+      psf_search_radius (int or float or None): Radius in pixels about the PSF position expected
+        from EACQ_COL/EACQ_ROW and FSMX/FSMY within which the PSF is searched for. None or <= 0
+        searches the whole frame. See estimate_psf_pix_and_ct.
+      platescale (float): EXCAM plate scale in mas/pixel, to convert FSMX/FSMY to pixels.
+      core_radius (int or float): Radius in pixels about each PSF position within which the core
+        is measured. See estimate_psf_pix_and_ct.
+      pupil_radius (int or float or None): Radius in pixels of the aperture about each pupil image
+        within which the unocculted flux is summed. None or <= 0 sums the whole frame. See
+        estimate_psf_pix_and_ct.
 
     Returns:
       PSF cube, data quality cube, HDU list with the CT array measurements,
@@ -497,13 +588,14 @@ def generate_ct_cal(
         # reported FSM position scatters from frame to frame
         dither_datasets, _ = corgidrp.data.Dataset(img_frames).split_dataset(
             exthdr_keywords=["FSMX", "FSMY"], tolerances={"FSMX": fsm_tolerance, "FSMY": fsm_tolerance})
-        # median combine the frames in each dither group
+        # median combine the frames in each dither group, if any dither is repeated; otherwise the input
+        # frames are used as they are. The groups are kept in the input order of their first frame, so the
+        # PSFs come out in the same order whether or not frames were combined.
         combined_img_frames = []
-        # add the pupil dataset back into the datasets split by dither
-        dither_datasets.append(corgidrp.data.Dataset(pupil_frames))
-        # only combine frames if each dataset actually contains multiple frames, if each individual frame is already
-        # unique in dither position then the original input dataset works fine as is
-        if len(dither_datasets) < len(dataset):
+        if len(dither_datasets) < len(img_frames):
+            input_index = {id(frame): i_frame for i_frame, frame in enumerate(img_frames)}
+            dither_datasets = sorted(dither_datasets,
+                                     key=lambda group: min(input_index[id(frame)] for frame in group))
             for dither_dataset in dither_datasets:
                 # grab all frames in the dataset
                 data_array = [frame.data for frame in dither_dataset]
@@ -513,7 +605,9 @@ def generate_ct_cal(
                 im = corgidrp.data.Image(comb, pri_hdr=dither_dataset[0].pri_hdr, ext_hdr=dither_dataset[0].ext_hdr)
                 im.filename = dither_dataset[-1].filename
                 combined_img_frames.append(im)
-            dataset = corgidrp.data.Dataset(combined_img_frames)
+            # The pupil frames are not combined: estimate_psf_pix_and_ct averages their fluxes. A pixelwise
+            # median of pupil frames taken at high EM gain is biased low (skewed EM gain noise distribution).
+            dataset = corgidrp.data.Dataset(combined_img_frames + pupil_frames)
 
     # All frames must have the same CFAM filter
     cfam_list = []
@@ -529,7 +623,11 @@ def generate_ct_cal(
     psf_loc_est, ct_est = \
         corgidrp.corethroughput.estimate_psf_pix_and_ct(dataset,
             roi_radius=roi_radius,
-            cfam_version=cfam_version)
+            cfam_version=cfam_version,
+            psf_search_radius=psf_search_radius,
+            platescale=platescale,
+            core_radius=core_radius,
+            pupil_radius=pupil_radius)
 
     # Build the PSF cube. Each stamp is centered so the PSF lands on
     # the stamp's central pixel.

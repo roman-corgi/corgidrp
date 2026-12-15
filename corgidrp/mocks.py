@@ -3413,6 +3413,10 @@ def create_ct_psfs(fwhm_mas, cfam_name='1F', n_psfs=10, e2e=False):
     prhd['VISTYPE'] = 'CGIVST_CAL_CORETHRPT'
     # cfam filter
     exthd['CFAMNAME'] = cfam_name
+    # The PSFs are placed at (512, 512) plus an offset that is also written to FSMX/FSMY below, so the
+    # position expected from the headers is EACQ_COL/EACQ_ROW (the FPM center) plus the FSM offset
+    exthd['EACQ_COL'] = 512.
+    exthd['EACQ_ROW'] = 512.
     # Mock ERR
     err = np.ones([1024,1024])
     # Mock DQ
@@ -3504,6 +3508,10 @@ def create_ct_psfs_with_mask(fwhm_mas, cfam_name='1F', n_psfs=10, image_shape=(1
     image_center = (center_x, center_y)
     exthd['STARLOCX'] = center_x
     exthd['STARLOCY'] = center_y
+    # The PSFs are placed at the image center plus an offset that is also written to FSMX/FSMY below, so the
+    # position expected from the headers is EACQ_COL/EACQ_ROW (the FPM center) plus the FSM offset
+    exthd['EACQ_COL'] = float(center_x)
+    exthd['EACQ_ROW'] = float(center_y)
 
     # Determine the stamp size for the PSF: +/- 3 FWHM in pixels.
     fwhm_pix = int(np.ceil(fwhm_mas / 21.8))
@@ -3580,6 +3588,9 @@ def create_ct_psfs_with_mask(fwhm_mas, cfam_name='1F', n_psfs=10, image_shape=(1
 
         image[y_start:y_start+stamp_shape[0], x_start:x_start+stamp_shape[1]] = psf_stamp
 
+        # FSM offset (mas) of this PSF from the FPM center, as in create_ct_psfs (21.8 mas/pixel)
+        exthd['FSMX'] = 21.8 * x_offset
+        exthd['FSMY'] = 21.8 * y_offset
         data_psf.append(Image(image, pri_hdr=prhd, ext_hdr=exthd, err=err, dq=dq))
 
     return data_psf, np.array(psf_loc), np.array(half_psf)
@@ -3743,6 +3754,11 @@ def create_ct_interp(
     # Default headers
     prhd, exthd, errhdr, dqhdr, biashdr = create_default_L2b_headers()
     exthd['CFAMNAME'] = '1F'
+    # The PSFs are placed around the FPM at (fpm_x, fpm_y), and each frame's FSMX/FSMY is the PSF's offset
+    # from it (21.8 mas/pixel), so the position expected from the headers is EACQ_COL/EACQ_ROW plus the
+    # FSM offset
+    exthd['EACQ_COL'] = float(fpm_x)
+    exthd['EACQ_ROW'] = float(fpm_y)
     # Mock error
     err = np.ones([1024,1024])
 
@@ -3790,6 +3806,9 @@ def create_ct_interp(
         psf_loc += [[x_image-imshape[0]//2, y_image-imshape[0]//2]]
         # Add numerator of core throughput
         half_psf += [image[image>=image.max()/2].sum()]
+        # FSM offset (mas) of this PSF from the FPM
+        exthd['FSMX'] = 21.8 * (x_image - fpm_x)
+        exthd['FSMY'] = 21.8 * (y_image - fpm_y)
         # Build up the Dataset
         data_psf += [Image(image,pri_hdr=prhd, ext_hdr=exthd, err=err)]
 

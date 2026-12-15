@@ -135,7 +135,7 @@ def centroid(frame):
     return xcen, ycen
 
 
-def centroid_with_roi(frame, roi_radius=5, centering_initial_guess=None, gaussian_kernel_size=None):
+def centroid_with_roi(frame, roi_radius=5, centering_initial_guess=None, gaussian_kernel_size=None, clip_negative=False):
     """
     Finds the centroid in a sub-region around a given initial guess (or the brightest pixel if no guess is provided).
 
@@ -146,6 +146,8 @@ def centroid_with_roi(frame, roi_radius=5, centering_initial_guess=None, gaussia
                                                            If None, defaults to the brightest pixel.
         gaussian_kernel_size (int or None, optional): Size of the gaussian kernel convolved with the frame through before guessing the center.
                                                     If None, no filtering is done. 
+        clip_negative (bool, optional): If True, negative pixels (e.g. background-subtraction noise) get zero weight,
+                                        so the centroid cannot fall outside the ROI. Defaults to False.
 
     Returns:
         tuple: (xcen, ycen) X and Y centroid coordinates.
@@ -169,6 +171,8 @@ def centroid_with_roi(frame, roi_radius=5, centering_initial_guess=None, gaussia
     x_min = max(0, peak_x - roi_radius)
     x_max = min(frame.shape[1], peak_x + roi_radius + 1)
     sub_frame = frame[y_min:y_max, x_min:x_max]
+    if clip_negative:
+        sub_frame = np.where(sub_frame < 0, 0., sub_frame)
 
     # 3) Create index arrays for sub_frame, offset so they match the full-frame coords
     y_indices, x_indices = np.indices(sub_frame.shape)
