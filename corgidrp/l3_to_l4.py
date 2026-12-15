@@ -194,8 +194,15 @@ def distortion_correction(input_dataset, astrom_calibration):
 
             # The distortion fit is centered on detector pixel (512, 512), even after cropping.
             gridy, gridx = np.indices(im_data_single.shape)
-            xorig = gridx + undistorted_data.ext_hdr.get('DETPIX0X', 0) - 512
-            yorig = gridy + undistorted_data.ext_hdr.get('DETPIX0Y', 0) - 512
+            hdr = undistorted_data.ext_hdr
+            if 'DETPIX0X' in hdr:
+                beam = pol_idx if 'DETPIX1X' in hdr else 0
+                xorig = gridx + hdr[f'DETPIX{beam}X'] - 512
+                yorig = gridy + hdr[f'DETPIX{beam}Y'] - 512
+            else:
+                # Older split images have no detector origins. Keep their original centering.
+                xorig = gridx - im_data_single.shape[1] // 2
+                yorig = gridy - im_data_single.shape[0] // 2
 
             ### compute the distortion map based on the calibration file passed in
             fitparams = (distortion_order + 1)**2
@@ -2064,6 +2071,9 @@ def combine_polarization_states(input_dataset,
 
     for frame in total_intensity_dataset:
         frame.ext_hdr['NAXIS'] = 2
+        # The summed image no longer has a separate origin for each beam.
+        for key in ('DETPIX0X', 'DETPIX0Y', 'DETPIX1X', 'DETPIX1Y'):
+            frame.ext_hdr.pop(key, None)
     if 'NAXIS3' in frame.ext_hdr:   
         del frame.ext_hdr['NAXIS3']
 

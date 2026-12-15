@@ -138,6 +138,8 @@ def split_image_by_polarization_state(input_dataset,
     Split each polarimetric input image into two images by its polarization state, 
     recompose the two images into a 2 x image_size x image_size datacube
 
+    DETPIX0X/Y and DETPIX1X/Y record the detector origins of the two slices.
+
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (L2b-level), should all be taken with the same color filter (same CFAMNAME header)
         image_center_x (optional, float): x pixel coordinate location of the center location between the two polarized images on the detector,
@@ -265,7 +267,13 @@ def split_image_by_polarization_state(input_dataset,
             im_dq_new[0, y_left - image_center_y <= x_left - image_center_x] = 1
             im_dq_new[1, y_right - image_center_y >= x_right - image_center_x] = 1           
 
-        #update data, err, and dq
+        # Both beam cutouts are relative to the same input image.
+        origin_x = image.ext_hdr.get('DETPIX0X', 0)
+        origin_y = image.ext_hdr.get('DETPIX0Y', 0)
+        for beam, (x0, y0) in enumerate((start_left, start_right)):
+            image.ext_hdr[f'DETPIX{beam}X'] = origin_x + x0
+            image.ext_hdr[f'DETPIX{beam}Y'] = origin_y + y0
+
         image.data = im_data_new
         image.err = im_err_new
         image.dq = im_dq_new
@@ -450,11 +458,11 @@ def crop(input_dataset, sizexy=None, centerxy=None):
             exthdr["STARLOCX"] -= x1
             exthdr["STARLOCY"] -= y1
             updated_hdrs.append('STARLOCX/Y')
-        if not ("DETPIX0X" in exthdr.keys()):
-            exthdr.set('DETPIX0X',0)
-            exthdr.set('DETPIX0Y',0)
-        exthdr.set('DETPIX0X',exthdr["DETPIX0X"]+x1)
-        exthdr.set('DETPIX0Y',exthdr["DETPIX0Y"]+y1)
+        exthdr['DETPIX0X'] = exthdr.get('DETPIX0X', 0) + x1
+        exthdr['DETPIX0Y'] = exthdr.get('DETPIX0Y', 0) + y1
+        if 'DETPIX1X' in exthdr:
+            exthdr['DETPIX1X'] += x1
+            exthdr['DETPIX1Y'] += y1
 
         new_frame = data.Image(cropped_frame_data,prihdr,exthdr,cropped_frame_err,cropped_frame_dq,frame.err_hdr,frame.dq_hdr)
         new_frame.filename = frame.filename

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import os
 from corgidrp import data, mocks, astrom
-from corgidrp.l2b_to_l3 import crop
+from corgidrp.l2b_to_l3 import crop, split_image_by_polarization_state
 from corgidrp.l3_to_l4 import distortion_correction
 
 def test_distortion_correction():
@@ -48,6 +48,16 @@ def test_distortion_correction():
     interior = np.s_[..., 16:-16, 16:-16]
     np.testing.assert_allclose(actual.data[interior], expected.data[interior], atol=1e-6)
     np.testing.assert_allclose(actual.err[interior], expected.err[interior], atol=1e-6)
+
+    # Each beam should match its own region of the corrected detector.
+    for prism in ('POL0', 'POL45'):
+        distortion_dataset[0].ext_hdr['DPAMNAME'] = prism
+        undistorted_dataset[0].ext_hdr['DPAMNAME'] = prism
+        expected = split_image_by_polarization_state(undistorted_dataset, image_size=54)[0]
+        beams = split_image_by_polarization_state(distortion_dataset, image_size=54)
+        actual = distortion_correction(beams, astrom_cal)[0]
+        np.testing.assert_allclose(actual.data[interior], expected.data[interior], atol=1e-6)
+        np.testing.assert_allclose(actual.err[interior], expected.err[interior], atol=1e-6)
 
 
 def test_distortion_correction_pol():

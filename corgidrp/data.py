@@ -4362,6 +4362,7 @@ class MuellerMatrix(Image):
             # they are dropped rather than carried onto the combined calibration product.
             deleted_keywords=corgidrp.check.deleted_keywords_default + [
                 'STAR_X1', 'STAR_Y1', 'STAR_X2', 'STAR_Y2', 'STARPRSM',
+                'DETPIX0X', 'DETPIX0Y', 'DETPIX1X', 'DETPIX1Y',
             ]
         )
             super().__init__(data_or_filepath, pri_hdr=pri_hdr, ext_hdr=ext_hdr, err=err, err_hdr=err_hdr, dq_hdr=dq_hdr)
@@ -4449,6 +4450,7 @@ class NDMuellerMatrix(Image):
             # they are dropped rather than carried onto the combined calibration product.
             deleted_keywords=corgidrp.check.deleted_keywords_default + [
                 'STAR_X1', 'STAR_Y1', 'STAR_X2', 'STAR_Y2', 'STARPRSM',
+                'DETPIX0X', 'DETPIX0Y', 'DETPIX1X', 'DETPIX1Y',
             ]
         )
             super().__init__(data_or_filepath, pri_hdr=pri_hdr, ext_hdr=ext_hdr, err=err, err_hdr=err_hdr, dq_hdr=dq_hdr)
