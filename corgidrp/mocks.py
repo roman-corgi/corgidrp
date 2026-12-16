@@ -1830,6 +1830,10 @@ def create_astrom_data(field_path, filedir=None, image_shape=(1024, 1024), targe
         exthdr['FTIMEUTC'] = frame_start.isot
         prihdr['RA'] = np.array(frame_targs).T[0][i]  # assume we will know something about the dither RA/DEC pointing
         prihdr['DEC'] = np.array(frame_targs).T[1][i]
+        # RA_APER/DEC_APER keep their default value, so the dithers are recorded as FSM offsets [mas] from the first
+        # pointing, by which boresight_calibration groups frames
+        exthdr['FSMX'] += (prihdr['RA'] - frame_targs[0][0]) * np.cos(np.radians(frame_targs[0][1])) * 3.6e6
+        exthdr['FSMY'] += (prihdr['DEC'] - frame_targs[0][1]) * 3.6e6
         # PA_APER is the north angle the stars were rendered with, as boresight_calibration expects
         prihdr['PA_APER'] = rotation
 
