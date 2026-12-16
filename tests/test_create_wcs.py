@@ -13,14 +13,31 @@ TEST_PIXELS = np.array([[511., 511.], [211., 211.], [811., 211.], [211., 811.], 
 
 
 def cd_matrix(platescale, northangle):
-    """CD matrix [deg/pixel] in the convention of corgidrp (north angle in deg, plate scale in mas/pixel)."""
+    """CD matrix [deg/pixel] in the convention of corgidrp.
+
+    Args:
+        platescale (float): Plate scale [mas/pixel]
+        northangle (float): North angle [deg]
+
+    Returns:
+        np.ndarray: 2x2 CD matrix [deg/pixel]
+    """
     vert_ang = np.radians(northangle)
     pc = np.array([[-np.cos(vert_ang), np.sin(vert_ang)], [np.sin(vert_ang), np.cos(vert_ang)]])
     return pc * (platescale * 0.001) / 3600.
 
 
 def tan_wcs(cdmatrix, crpix, crval):
-    """TAN WCS with a 1-based reference pixel."""
+    """TAN WCS with a 1-based reference pixel.
+
+    Args:
+        cdmatrix (np.ndarray): 2x2 CD matrix [deg/pixel]
+        crpix (array-like): 1-based reference pixel (x, y)
+        crval (array-like): RA and Dec of the reference pixel [deg]
+
+    Returns:
+        astropy.wcs.WCS: the WCS
+    """
     w = wcs.WCS(naxis=2)
     w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
     w.wcs.cd = cdmatrix
@@ -30,12 +47,30 @@ def tan_wcs(cdmatrix, crpix, crval):
 
 
 def true_wcs(target, platescale, northangle, boresight_pix):
-    """WCS of a frame whose commanded pointing lands boresight_pix [pixel] away from the detector center (1-based 512)."""
+    """WCS of a frame whose commanded pointing lands boresight_pix away from the detector center (1-based 512).
+
+    Args:
+        target (tuple): Commanded RA and Dec [deg]
+        platescale (float): Plate scale [mas/pixel]
+        northangle (float): North angle of the frame [deg]
+        boresight_pix (np.ndarray): Detector vector from the detector center to the commanded pointing [pixel]
+
+    Returns:
+        astropy.wcs.WCS: the true WCS of the frame
+    """
     return tan_wcs(cd_matrix(platescale, northangle), np.array([512., 512.]) - boresight_pix, target)
 
 
 def max_separation_mas(header, reference_wcs):
-    """Largest sky separation [mas] between the WCS in a header and a reference WCS over TEST_PIXELS."""
+    """Largest sky separation between the WCS in a header and a reference WCS over TEST_PIXELS.
+
+    Args:
+        header (astropy.io.fits.Header): Header with the WCS to check
+        reference_wcs (astropy.wcs.WCS): The reference WCS
+
+    Returns:
+        float: Largest separation [mas]
+    """
     header_wcs = wcs.WCS(header)
     return np.max(header_wcs.pixel_to_world(*TEST_PIXELS.T).separation(reference_wcs.pixel_to_world(*TEST_PIXELS.T)).to_value(u.mas))
 
@@ -108,7 +143,15 @@ def test_create_wcs():
 
 
 def make_frames(targets, pa_apers):
-    """L2b frames with only the header keywords create_wcs reads."""
+    """L2b frames with only the header keywords create_wcs reads.
+
+    Args:
+        targets (list): Commanded (RA, Dec) of each frame [deg]
+        pa_apers (list): PA_APER of each frame [deg]
+
+    Returns:
+        corgidrp.data.Dataset: the frames
+    """
     frames = []
     for (ra, dec), pa_aper in zip(targets, pa_apers):
         prihdr, exthdr, _, _, _ = mocks.create_default_L2b_headers()
@@ -172,8 +215,27 @@ def test_create_wcs_recovers_injected_pointing_offset(roll):
     assert max_separation_mas(updated[0].ext_hdr, truth) < 2.
 
 
+def test_create_wcs_without_boresight_offset():
+    """With apply_boresight_offset=False the commanded pointing lands on the detector center, whatever the calibration's offset."""
+    platescale, northangle = 21.8, 20.
+    cal_truth = true_wcs(LMC_TARGET, platescale, northangle, np.array([15., -8.]))
+    ra_offset, dec_offset = SkyCoord(*LMC_TARGET, unit='deg').spherical_offsets_to(cal_truth.pixel_to_world(511., 511.))
+    cal_frames = make_frames([LMC_TARGET], [0.])
+    cal_vector = np.zeros(39)
+    cal_vector[:6] = [LMC_TARGET[0], LMC_TARGET[1], platescale, northangle, ra_offset.deg, dec_offset.deg]
+    astrom_cal = data.AstrometricCalibration(cal_vector, pri_hdr=cal_frames[0].pri_hdr, ext_hdr=cal_frames[0].ext_hdr,
+                                             input_dataset=cal_frames)
+
+    science = make_frames([(210.3, 31.7)], [30.])
+    updated = create_wcs(science, astrom_cal, apply_boresight_offset=False)
+    truth = true_wcs((210.3, 31.7), platescale, northangle + 30., np.zeros(2))
+    assert max_separation_mas(updated[0].ext_hdr, truth) < 0.1
+    assert 'without the boresight offset' in str(updated[0].ext_hdr['HISTORY'])
+
+
 if __name__ == "__main__":
     test_create_wcs()
     test_create_wcs_boresight_offset_follows_roll_and_declination()
     test_create_wcs_recovers_injected_pointing_offset(0.)
+    test_create_wcs_without_boresight_offset()
     test_create_wcs_recovers_injected_pointing_offset(30.)
