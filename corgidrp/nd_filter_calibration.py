@@ -112,8 +112,37 @@ def compute_expected_band_irradiance(star_name, filter_name):
     calspec_flux = fluxcal.read_cal_spec(calspec_filepath, wave)
     return fluxcal.calculate_band_irradiance(transmission, calspec_flux, wave)
 
+def compute_expected_band_flux(star_name, filter_name):
+    """
+    Compute the expected band flux (erg/(s*cm^2*AA)) for a given star.
 
-def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files = None, flux_or_irr="irr", phot_kwargs=None):
+    Parameters:
+        star_name (str): The name of the star or file path to the (calspec) SED fits file for which to compute the band flux.
+        filter_name (str): The name of the filter used to determine the transmission curve.
+
+    Returns:
+        float: The computed average band flux in erg/(s*cm^2*AA).
+    
+    Raises:
+        ValueError: If no matching filter curve file is found.
+    """
+    if star_name.split(".")[-1] == "fits":
+        calspec_filepath = star_name
+    else:
+        calspec_filepath = fluxcal.get_calspec_file(star_name)[0]
+    datadir = os.path.join(os.path.dirname(fluxcal.__file__), "data", "filter_curves")
+    filter_files = [f for f in os.listdir(datadir) if filter_name in f and f.endswith('.csv')]
+    if not filter_files:
+        raise ValueError(f"No filter curve available with name {filter_name}")
+    
+    filter_filename = os.path.join(datadir, filter_files[0])
+    wave, transmission = fluxcal.read_filter_curve(filter_filename)
+    calspec_flux = fluxcal.read_cal_spec(calspec_filepath, wave)
+    return fluxcal.calculate_band_flux(transmission, calspec_flux, wave)
+
+
+
+def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files = None, flux_or_irr="flux", phot_kwargs=None):
     """
     Compute the average flux calibration factor using dim stars (no ND filter).
 
@@ -163,8 +192,9 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
     new_fluxFac = FluxcalFactor(
         mean_cal_val,
         err=err_mean,
-        pri_hdr=entry.pri_hdr,
-        ext_hdr=entry.ext_hdr,
+        pri_hdr=fluxFac.pri_hdr,
+        ext_hdr=fluxFac.ext_hdr,
+        err_hdr = fluxFac.err_hdr,
         input_dataset=dim_stars_dataset
     )
     return new_fluxFac
@@ -192,7 +222,7 @@ def _compute_od_for_file(entry, target, phot_method, phot_kwargs, ref_fpam_name,
         ref_fpam_h (float): The reference FPAM horizontal position.
         ref_fpam_v (float): The reference FPAM vertical position.
         ref_cfam_name (str): The reference CFAM name for validation.
-        expected_flux (float): The expected flux value for computing OD in erg/(s*cm^2)
+        expected_flux (float): The expected flux value for computing OD in 'photoelectron/s'
         gaussian_kernel_size (int): Size of gaussian kernel used to make the PSF centroid algorithm more robust against noise.  
 
     Returns:
@@ -269,14 +299,18 @@ def process_bright_target(target, files, cal_factor, od_raster_threshold,
     exptime          = first_hdr.get('EXPTIME')
 
     if type(cal_factor) == FluxcalFactor:
+        if cal_factor.ext_hdr['BUNIT'] != 'erg/(s * cm^2 * AA)/(photoelectron/s)':
+            raise ValueError("fluxcal factor should have unit: 'erg/(s * cm^2 * AA)/(photoelectron/s), not " + cal_factor.ext_hdr['BUNIT'])
         cal_factor_value = cal_factor.fluxcal_fac
     else:
         cal_factor_value = cal_factor
-
+        
+    # Compute expected irr
+    # expected_irradiance_no_nd = compute_expected_band_irradiance(target, ref_cfam_name)
+    # expected_flux = expected_irradiance_no_nd / cal_factor_value
     # Compute expected flux
-    expected_irradiance_no_nd = compute_expected_band_irradiance(target, ref_cfam_name)
-    expected_flux = expected_irradiance_no_nd / cal_factor_value
-
+    expected_flux_no_nd = compute_expected_band_flux(target, ref_cfam_name)
+    expected_flux = expected_flux_no_nd / cal_factor_value
     od_values, x_values, y_values = [], [], []
 
     for entry in files:
@@ -413,7 +447,7 @@ def calculate_od_at_new_location(clean_frame_entry, fpamfsamcal,
 def create_nd_filter_cal(stars_dataset,
                          od_raster_threshold = 0.1,
                          phot_method="Aperture",
-                         flux_or_irr="irr",
+                         flux_or_irr="flux",
                          phot_kwargs=None,
                          fluxcal_factor=None,
                          calspec_files = None,

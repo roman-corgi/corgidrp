@@ -47,14 +47,14 @@ BRIGHT_EXPTIME = 5.0
 FWHM = 3
 FILTER_USED = '3C'
 INPUT_OD = 2.25
-CAL_FACTOR = 1e-7
+CAL_FACTOR = 1e-16
 OD_RASTER_THRESHOLD = 0.1
 OD_TEST_TOLERANCE = 0.2
 FILESAVE = True
 ADD_GAUSS = False
 BACKGROUND = 3
 PHOT_METHOD = "Aperture"
-FLUX_OR_IRR = 'irr'
+FLUX_OR_IRR = 'flux'
 
 if PHOT_METHOD == "Aperture":
     PHOT_ARGS = {
@@ -129,7 +129,7 @@ def mock_dim_dataset_files(dim_exptime, filter_used, cal_factor, save_mocks, out
     os.makedirs(output_path, exist_ok=True)
     dim_star_images = []
     for star_name in DIM_STARS:
-        dim_star_flux = nd_filter_calibration.compute_expected_band_irradiance(star_name, filter_used)
+        dim_star_flux = nd_filter_calibration.compute_expected_band_flux(star_name, filter_used)
         flux_image = mocks.create_flux_image(
             dim_star_flux, FWHM, cal_factor, filter=filter_used, fpamname="HOLE", target_name=star_name,
             fsm_x=0, fsm_y=0, exptime=dim_exptime, filedir=output_path,
@@ -177,7 +177,7 @@ def mock_bright_dataset_files(bright_exptime, filter_used, OD, cal_factor, save_
     ND_transmission = 10 ** (-OD)
     bright_star_images = []
     for star_name in BRIGHT_STARS:
-        bright_star_flux = nd_filter_calibration.compute_expected_band_irradiance(star_name, filter_used)
+        bright_star_flux = nd_filter_calibration.compute_expected_band_flux(star_name, filter_used)
         attenuated_flux = bright_star_flux * ND_transmission
         for dy in [-10, 0, 10]:
             for dx in [-10, 0, 10]:
@@ -278,6 +278,12 @@ def test_compute_exp_irrad():
     name_irr = nd_filter_calibration.compute_expected_band_irradiance('Vega', '3C')
     file_irr = nd_filter_calibration.compute_expected_band_irradiance(calspec_filepath, '3C')
     assert file_irr == name_irr
+    
+def test_compute_exp_flux():
+    print("**Testing calculation of same flux with star name and calspec file**")
+    name_flux = nd_filter_calibration.compute_expected_band_flux('Vega', '3C')
+    file_flux = nd_filter_calibration.compute_expected_band_flux(calspec_filepath, '3C')
+    assert file_flux == name_flux
 
 def test_nd_filter_calibration_object_with_calspec(bright_files_cached):
     print("**Testing ND filter calibration object generation and expected headers with calspec file input**")
@@ -509,7 +515,7 @@ def test_nd_filter_calibration_with_fluxcal(dim_dir, stars_dataset_cached, phot_
         }
         fluxcal_obj = fluxcal.calibrate_fluxcal_aper(
             dim_dataset, 
-            flux_or_irr="irr", 
+            flux_or_irr="flux", 
             phot_kwargs=phot_kwargs
         )
     else:
@@ -524,10 +530,10 @@ def test_nd_filter_calibration_with_fluxcal(dim_dir, stars_dataset_cached, phot_
         }
         fluxcal_obj = fluxcal.calibrate_fluxcal_gauss2d(
             dim_dataset, 
-            flux_or_irr="irr", 
+            flux_or_irr="flux", 
             phot_kwargs=phot_kwargs
         )
-    assert fluxcal_obj.ext_hdr['BUNIT'] == 'erg/(s * cm^2)/(photoelectron/s)'
+    assert fluxcal_obj.ext_hdr['BUNIT'] == 'erg/(s * cm^2 * AA)/(photoelectron/s)'
     results = nd_filter_calibration.create_nd_filter_cal(
         stars_dataset_cached,
         OD_RASTER_THRESHOLD,
@@ -566,7 +572,7 @@ def test_aperture_radius_sensitivity(stars_dataset_cached, aper_radius):
     }
     ds_copy = copy.deepcopy(stars_dataset_cached)
     results = nd_filter_calibration.create_nd_filter_cal(
-        ds_copy, OD_RASTER_THRESHOLD, "Aperture", "irr", phot_args, 
+        ds_copy, OD_RASTER_THRESHOLD, "Aperture", "flux", phot_args, 
         fluxcal_factor = None)[0]
     ods = results.data
     avg_od = np.mean(ods[:, 0])
@@ -587,7 +593,7 @@ def test_background_effect(tmp_path):
     dim_dir_no.mkdir(exist_ok=True)
     dim_dir_bg.mkdir(exist_ok=True)
     dim_files_no = mock_dim_dataset_files(DIM_EXPTIME, FILTER_USED, CAL_FACTOR, save_mocks=False,
-                                      output_path=str(dim_dir_no), background_val=0, add_gauss_noise_val=False)
+                                      output_path=str(dim_dir_no), background_val=0, add_gauss_noise_val=ADD_GAUSS)
     dim_files_bg = mock_dim_dataset_files(DIM_EXPTIME, FILTER_USED, CAL_FACTOR, save_mocks=False,
                                       output_path=str(dim_dir_bg), background_val=BACKGROUND, add_gauss_noise_val=ADD_GAUSS)
 
@@ -597,7 +603,7 @@ def test_background_effect(tmp_path):
     bright_dir_no.mkdir(exist_ok=True)
     bright_dir_bg.mkdir(exist_ok=True)
     bright_files_no = mock_bright_dataset_files(BRIGHT_EXPTIME, FILTER_USED, INPUT_OD, CAL_FACTOR, save_mocks=False,
-                                                output_path=str(bright_dir_no), background_val=0, add_gauss_noise_val=False)
+                                                output_path=str(bright_dir_no), background_val=0, add_gauss_noise_val=ADD_GAUSS)
     bright_files_bg = mock_bright_dataset_files(BRIGHT_EXPTIME, FILTER_USED, INPUT_OD, CAL_FACTOR, save_mocks=False,
                                                 output_path=str(bright_dir_bg), background_val=BACKGROUND, add_gauss_noise_val=ADD_GAUSS)
     
