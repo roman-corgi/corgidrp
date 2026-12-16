@@ -1137,9 +1137,45 @@ def compute_platescale_and_northangle(image, source_info, center_radius=1, max_p
     
     return platescale, north_angle
 
-def compute_boresight(image, source_info, target_coordinate, cal_properties):
+def _default_reference_pixel(image_shape):
+    """
+    The 0-based (x, y) detector pixel at which the boresight is reported when no reference pixel is given.
+
+    This is the pixel the boresight has always referred to: 1-based (512, 512), i.e. 0-based (511, 511), for a
+    1024 x 1024 frame.
+
+    Args:
+        image_shape (tuple): Shape (rows, columns) of the full frame
+
+    Returns:
+        tuple: 0-based (x, y) pixel
+    """
+    return (float(image_shape[1] // 2 - 1), float(image_shape[0] // 2 - 1))
+
+
+def _check_reference_pixel(reference_pixel):
+    """
+    Check a reference pixel given as 0-based detector (x, y) and return it as two floats.
+
+    Args:
+        reference_pixel (array-like): 0-based detector (x, y) pixel
+
+    Returns:
+        tuple: (x, y) as floats
+    """
+    try:
+        pixel = np.asarray(reference_pixel, dtype=float)
+    except (TypeError, ValueError):
+        pixel = np.array([np.nan])
+    if pixel.shape != (2,) or not np.all(np.isfinite(pixel)):
+        raise ValueError("reference_pixel must be two finite numbers, the 0-based detector (x, y) pixel, not {0}"
+                         .format(reference_pixel))
+    return (float(pixel[0]), float(pixel[1]))
+
+
+def compute_boresight(image, source_info, target_coordinate, cal_properties, reference_pixel=None):
     """ 
-    Used to find the offset between the target and the center of the image.
+    Used to find the offset between the target and the reference pixel of the image.
 
     Args:
         image (numpy.ndarray): 2D array of image data
@@ -1150,10 +1186,12 @@ def compute_boresight(image, source_info, target_coordinate, cal_properties):
         cal_properties (tuple):
             (float): Platescale
             (float): North angle
+        reference_pixel (array-like, optional): 0-based detector (x, y) pixel whose sky position is measured; None is
+            0-based (511, 511) for a 1024 x 1024 frame, the pixel used before the keyword existed (default: None)
 
     Returns:
-        ra_offset (float): the offset in RA [deg] *from the target pointing RA *to the true RA of the center coord
-        dec_offset (float): the offset in Dec [deg] *from the target pointing Dec *to the true Dec of the center coord
+        ra_offset (float): the offset in RA [deg] *from the target pointing RA *to the true RA of the reference pixel
+        dec_offset (float): the offset in Dec [deg] *from the target pointing Dec *to the true Dec of the reference pixel
     
     """
     if type(image) != np.ndarray:
@@ -1170,6 +1208,10 @@ def compute_boresight(image, source_info, target_coordinate, cal_properties):
 
     if type(cal_properties) != tuple:
         raise TypeError('cal_properties must be tuple (platescale, north_angle)')
+
+    if reference_pixel is None:
+        reference_pixel = _default_reference_pixel(np.shape(image))
+    reference_x, reference_y = _check_reference_pixel(reference_pixel)
 
     # use only center quadrant
     imageshape = np.shape(image)
@@ -1217,12 +1259,12 @@ def compute_boresight(image, source_info, target_coordinate, cal_properties):
     # boresight_x,y is the average offset from a star's predicted image location to its actual position given platescale and northangle alone
     # such that x_predict [predicted pixel location] + offset [pixel] = x_center [image pixel location]
     boresight_x, boresight_y = np.median(boresights[:,0]), np.median(boresights[:,1]) 
-    # we want to know what the ~actual (512, 512) pixels location would be in the 'predicted' frame so we have
-    # predicted_x + offset = 512.   OR      predicted_x = 512. - offset
-    true_center_x, true_center_y = 512.- boresight_x, 512.- boresight_y
+    # we want to know where the reference pixel would be in the 'predicted' frame so we have
+    # predicted_x + offset = reference_x   OR      predicted_x = reference_x - offset (0-based, like the positions)
+    true_center_x, true_center_y = reference_x - boresight_x, reference_y - boresight_y
 
     # convert back to skycoord
-    true_center_coord = astropy.wcs.utils.pixel_to_skycoord(true_center_x, true_center_y, wcs=w, origin=1)
+    true_center_coord = astropy.wcs.utils.pixel_to_skycoord(true_center_x, true_center_y, wcs=w, origin=0)
     # true_center_ra, true_center_dec = true_center_coord.ra.value, true_center_coord.dec.value
     # boresight_ra, boresight_dec = target_coordinate[0] - true_center_ra, target_coordinate[1] - true_center_dec
     target_skycoord = SkyCoord(target_coordinate[0], target_coordinate[1], unit='deg')
@@ -1514,7 +1556,8 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
                           pa_tolerance=0.1, keywords_to_split_dataset_by=None, pointing_tolerance=0.5, fsm_tolerance=5.,
                           match_radius=2., max_pointing_offset=10., northangle_tol=2., min_match_fraction=0.25, match_method='auto', min_matches=4,
                           clip_sigma=5., clip_max_iterations=10, fit_pair_offsets=False, reference_group_index=None,
-                          group_northangle_tol=0.2, group_platescale_tol=0.1, distortion_radius=None, distortion_center=None):
+                          group_northangle_tol=0.2, group_platescale_tol=0.1, distortion_radius=None, distortion_center=None,
+                          reference_pixel=None):
     """
     Perform the boresight calibration of a dataset.
     
@@ -1577,13 +1620,25 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             (Default: None)
         distortion_center (tuple of float, optional): Distortion fit only. The (x, y) pixel position from which distortion_radius is
             measured; None is the centre of the polynomial, pixel (512, 512) (Default: None)
+        reference_pixel (array-like, optional): 0-based (x, y) pixel of the 1024 x 1024 L2b image whose RA and Dec are
+            reported as the boresight, for example the acquisition pixel of a coronagraph mask. It is stored in the product
+            as REFPIX_X/REFPIX_Y, which create_wcs reads. The RA/Dec comes from the linear solution (plate scale and north
+            angle) fitted to the measured, uncorrected positions, so it is most accurate near the field center, where the
+            distortion is small. None is 0-based (511, 511), the pixel used before the keyword existed (Default: None)
 
     Returns:
-        corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing image center coords in (RA,DEC), platescale, and north angle
+        corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing the RA/DEC of the reference pixel, platescale, and north angle
         
     """
     if distortion_radius is not None and not distortion_radius > 0:
         raise ValueError("boresight_calibration: distortion_radius must be positive or None, not {0}".format(distortion_radius))
+    if reference_pixel is None:
+        reference_pixel = _default_reference_pixel(input_dataset[0].data.shape)
+    reference_pixel = _check_reference_pixel(reference_pixel)
+    rows, columns = input_dataset[0].data.shape
+    if not (-0.5 <= reference_pixel[0] <= columns - 0.5 and -0.5 <= reference_pixel[1] <= rows - 0.5):
+        raise ValueError("reference_pixel {0} is outside the {1} x {2} frame; give the 0-based detector (x, y) pixel"
+                         .format(reference_pixel, columns, rows))
 
     # load in the data considering multiple frames in the data
     dataset = input_dataset.copy()
@@ -1758,7 +1813,8 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
 
         cal_properties = compute_platescale_and_northangle(image, source_info=matched_sources, center_radius=center_radius,
                                                             fit_pair_offsets=fit_pair_offsets)
-        ra_off, dec_off = compute_boresight(image, source_info=matched_sources, target_coordinate=target_coordinate, cal_properties=cal_properties)
+        ra_off, dec_off = compute_boresight(image, source_info=matched_sources, target_coordinate=target_coordinate, cal_properties=cal_properties,
+                                             reference_pixel=reference_pixel)
         # calculate the corrected target position based on ra, dec offsets using skycoord to account for spherical coord system
         corrected_center_coord = target_skycoord.spherical_offsets_by(ra_off * astropy.units.deg, dec_off * astropy.units.deg)
         corr_ra, corr_dec = corrected_center_coord.ra.value, corrected_center_coord.dec.value
@@ -1850,6 +1906,8 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
         name = 'F'+str(i)+'POS'
         avg_cal.ext_hdr[name] = tuple(corr)
     avg_cal.ext_hdr['DISTRAD'] = (fitted_radius, 'max dist [pix] of fit stars from (512,512)')
+    avg_cal.ext_hdr['REFPIX_X'] = (reference_pixel[0], '0-based detector x of the boresight RA/DEC')
+    avg_cal.ext_hdr['REFPIX_Y'] = (reference_pixel[1], '0-based detector y of the boresight RA/DEC')
         
     # update the history
     if int(frames_to_combine) == 1:
@@ -1872,9 +1930,10 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
         history_msg += ("; reference catalogue positions propagated with proper motions to the MJDSRT "
                         "of {0} (MJD {1})".format(measured, mjd_range))
     reference_fsm = group_fsm(groups[reference_index])
-    history_msg += ("; boresight from group {0} of {1} (FSMX, FSMY = {2:.1f}, {3:.1f}); north angle = its PA_APER + "
-                    "{4:.4f} deg, the median offset from PA_APER over the groups"
-                    .format(reference_index + 1, len(groups), *reference_fsm, northangle_offset))
+    history_msg += ("; boresight from group {0} of {1} (FSMX, FSMY = {2:.1f}, {3:.1f}) at 0-based detector pixel "
+                    "(x, y) = ({4:.2f}, {5:.2f}); north angle = its PA_APER + {6:.4f} deg, the median offset from PA_APER "
+                    "over the groups".format(reference_index + 1, len(groups), *reference_fsm, *reference_pixel,
+                                             northangle_offset))
     if find_distortion and distortion_radius is not None:
         history_msg += ("; distortion fitted without the {0} matched stars farther than {1} pixels from ({2}, {3})"
                         .format(n_left_out, distortion_radius, center_x, center_y))

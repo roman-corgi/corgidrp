@@ -11,8 +11,8 @@ Filenames follow the convention ``cgi_<visitid>_<timestamp>_ast_cal.fits``.
 FITS HDU Structure
 ------------------
 
-Image HDU 1D array: (c); c is an array of calibration measurements of the following lengths: (boresight: length 2 (RA, DEC), 
-plate scale: length 1 (float), north angle: length 1 (float) at the PA_APER of the primary header, average offset: length 2 (floats) of the on-sky boresight offset (east, north) [deg] at the reference pointing,
+Image HDU 1D array: (c); c is an array of calibration measurements of the following lengths: (boresight: length 2 (RA, DEC) of the detector pixel REFPIX_X, REFPIX_Y, 
+plate scale: length 1 (float), north angle: length 1 (float) at the PA_APER of the primary header, average offset: length 2 (floats) of the on-sky offset (east, north) [deg] from the commanded pointing to that pixel at the reference pointing,
 distortion coeffs: length dependent on order of polynomial fit but the last value should be an int describing the polynomial order).
 Image HDU 3D array for (frames,row,col):  (f=varies with number of input images, r=varies with CFAM, c=varies with CFAM) 
 ERR HDU array: (1,c)
@@ -445,6 +445,10 @@ Image Header (HDU 1)
 | F2POS      | float      | 80.54532306822296              | -69.5163111965594                                                                                                        |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
 | DISTRAD    | float      | -999.0                         | Largest distance [pix] of the stars in the distortion fit from pixel (512, 512); -999.0 if no distortion was fitted      |
++------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
+| REFPIX_X   | float      | 511.0                          | 0-based x (column) in the 1024 x 1024 L2b image of the pixel whose RA/Dec is the boresight                               |
++------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
+| REFPIX_Y   | float      | 511.0                          | 0-based y (row) in the 1024 x 1024 L2b image of the pixel whose RA/Dec is the boresight                                  |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
 | HISTORY    | str        | Marked 0 frames as bad:  M...  | Processing history                                                                                                       |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+

@@ -233,9 +233,75 @@ def test_create_wcs_without_boresight_offset():
     assert 'without the boresight offset' in str(updated[0].ext_hdr['HISTORY'])
 
 
+def test_create_wcs_uses_stored_reference_pixel():
+    """
+    An AstrometricCalibration whose boresight is given at another pixel (REFPIX_X/REFPIX_Y) gives the right WCS at
+    other rolls and declinations. Read at the old default pixel instead, the same numbers would be off by the distance
+    between the two pixels.
+    """
+    platescale, northangle = 21.8, 20.
+    boresight_pix = np.array([15., -8.])
+    reference_pixel = (528., 507.)  # 0-based (x, y)
+    cal_truth = true_wcs(LMC_TARGET, platescale, northangle, boresight_pix)
+    boresight = cal_truth.pixel_to_world(*reference_pixel)
+    ra_offset, dec_offset = SkyCoord(*LMC_TARGET, unit='deg').spherical_offsets_to(boresight)
+    cal_frames = make_frames([LMC_TARGET], [0.])
+    cal_vector = np.zeros(39)
+    cal_vector[:6] = [boresight.ra.deg, boresight.dec.deg, platescale, northangle, ra_offset.deg, dec_offset.deg]
+    astrom_cal = data.AstrometricCalibration(cal_vector, pri_hdr=cal_frames[0].pri_hdr, ext_hdr=cal_frames[0].ext_hdr,
+                                             input_dataset=cal_frames)
+    astrom_cal.ext_hdr['REFPIX_X'], astrom_cal.ext_hdr['REFPIX_Y'] = reference_pixel
+
+    cases = [(LMC_TARGET, 0.), (LMC_TARGET, -95.), ((210.3, 31.7), 30.)]
+    science = make_frames([c[0] for c in cases], [c[1] for c in cases])
+    for (target, roll), frame in zip(cases, create_wcs(science, astrom_cal)):
+        truth = true_wcs(target, platescale, northangle + roll, boresight_pix)
+        assert max_separation_mas(frame.ext_hdr, truth) < 0.1, (target, roll)
+
+    # without the boresight offset the commanded pointing lands on the detector center, whatever pixel is reported
+    unshifted = create_wcs(make_frames([LMC_TARGET], [0.]), astrom_cal, apply_boresight_offset=False)[0]
+    landed = wcs.WCS(unshifted.ext_hdr).pixel_to_world(511., 511.)
+    assert landed.separation(SkyCoord(*LMC_TARGET, unit='deg')).to_value(u.mas) < 0.01
+
+    del astrom_cal.ext_hdr['REFPIX_X'], astrom_cal.ext_hdr['REFPIX_Y']
+    assert astrom_cal.reference_pixel is None
+    legacy = create_wcs(make_frames([LMC_TARGET], [0.]), astrom_cal)[0]
+    assert max_separation_mas(legacy.ext_hdr, true_wcs(LMC_TARGET, platescale, northangle, boresight_pix)) > 300.
+
+
+def test_reference_pixel_does_not_change_the_wcs():
+    """
+    End to end: calibrations of the same frames reported at two reference pixels describe the same sky, so create_wcs
+    gives the same WCS from both, and the WCS the stars were placed with, also at another roll.
+    """
+    field_path = astrom.default_field_path
+    platescale, northangle, roll = 21.8, 20., 30.
+    boresight_pix = np.array([15., -8.])
+
+    def injected_offset(rotation):
+        center = true_wcs(LMC_TARGET, platescale, rotation, boresight_pix).pixel_to_world(511., 511.)
+        return (center.ra.deg - LMC_TARGET[0], center.dec.deg - LMC_TARGET[1])
+
+    cal_dataset = mocks.create_astrom_data(field_path, platescale=platescale, rotation=northangle,
+                                           offset=injected_offset(northangle), add_gauss_noise=False, vignette_radius=None)
+    science = mocks.create_astrom_data(field_path, platescale=platescale, rotation=northangle + roll,
+                                       offset=injected_offset(northangle + roll), add_gauss_noise=False, vignette_radius=None)
+    truth = true_wcs(LMC_TARGET, platescale, northangle + roll, boresight_pix)
+    headers = []
+    for reference_pixel in [None, (528., 507.)]:
+        astrom_cal = astrom.boresight_calibration(cal_dataset, field_path, find_threshold=25, reference_pixel=reference_pixel)
+        for frame in science:
+            frame.pri_hdr['PA_APER'] = astrom_cal.pri_hdr['PA_APER'] + roll
+        headers.append(create_wcs(science, astrom_cal)[0].ext_hdr)
+        assert max_separation_mas(headers[-1], truth) < 2.
+    assert max_separation_mas(headers[1], wcs.WCS(headers[0])) < 0.01
+
+
 if __name__ == "__main__":
     test_create_wcs()
     test_create_wcs_boresight_offset_follows_roll_and_declination()
     test_create_wcs_recovers_injected_pointing_offset(0.)
     test_create_wcs_without_boresight_offset()
     test_create_wcs_recovers_injected_pointing_offset(30.)
+    test_create_wcs_uses_stored_reference_pixel()
+    test_reference_pixel_does_not_change_the_wcs()
