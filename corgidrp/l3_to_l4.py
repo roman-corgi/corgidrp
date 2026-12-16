@@ -2071,9 +2071,6 @@ def combine_polarization_states(input_dataset,
 
     for frame in total_intensity_dataset:
         frame.ext_hdr['NAXIS'] = 2
-        # The summed image no longer has a separate origin for each beam.
-        for key in ('DETPIX0X', 'DETPIX0Y', 'DETPIX1X', 'DETPIX1Y'):
-            frame.ext_hdr.pop(key, None)
     if 'NAXIS3' in frame.ext_hdr:   
         del frame.ext_hdr['NAXIS3']
 
