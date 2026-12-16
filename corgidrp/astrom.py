@@ -1514,7 +1514,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
                           pa_tolerance=0.1, keywords_to_split_dataset_by=None, pointing_tolerance=0.5, fsm_tolerance=5.,
                           match_radius=2., max_pointing_offset=10., northangle_tol=2., min_match_fraction=0.25, match_method='auto', min_matches=4,
                           clip_sigma=5., clip_max_iterations=10, fit_pair_offsets=False, reference_group_index=None,
-                          group_northangle_tol=0.2, group_platescale_tol=0.1):
+                          group_northangle_tol=0.2, group_platescale_tol=0.1, distortion_radius=None, distortion_center=None):
     """
     Perform the boresight calibration of a dataset.
     
@@ -1571,11 +1571,20 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             median over the groups by more than this [deg] (Default: 0.2)
         group_platescale_tol (float, optional): A warning names the groups whose plate scale differs from the median over the groups
             by more than this [mas/pixel] (Default: 0.1)
+        distortion_radius (float, optional): Distortion fit only. If given, matched stars farther than this [pixels] from
+            distortion_center are left out of the distortion fit, for example stars in the vignetted edge of the field, whose
+            positions can pull the polynomial; the plate scale, north angle and boresight still use them. None keeps all stars
+            (Default: None)
+        distortion_center (tuple of float, optional): Distortion fit only. The (x, y) pixel position from which distortion_radius is
+            measured; None is the centre of the polynomial, pixel (512, 512) (Default: None)
 
     Returns:
         corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing image center coords in (RA,DEC), platescale, and north angle
         
     """
+    if distortion_radius is not None and not distortion_radius > 0:
+        raise ValueError("boresight_calibration: distortion_radius must be positive or None, not {0}".format(distortion_radius))
+
     # load in the data considering multiple frames in the data
     dataset = input_dataset.copy()
 
@@ -1801,22 +1810,33 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
     if find_distortion:
         # use the found matches for distortion
         # the matches belong to the (combined) frames in dataset
-        first_stars, offsets, true_offsets, errs = format_distortion_inputs(dataset, source_matches=hold_matches, position_error=position_error,
+        distortion_matches = hold_matches
+        if distortion_radius is not None:
+            center_x, center_y = (512., 512.) if distortion_center is None else distortion_center
+            distortion_matches = [matches[np.hypot(np.asarray(matches['x']) - center_x, np.asarray(matches['y']) - center_y)
+                                          <= distortion_radius] for matches in hold_matches]
+            n_left_out = sum(len(matches) for matches in hold_matches) - sum(len(matches) for matches in distortion_matches)
+        first_stars, offsets, true_offsets, errs = format_distortion_inputs(dataset, source_matches=distortion_matches,
+                                                                             position_error=position_error,
                                                                              fit_pair_offsets=fit_pair_offsets)
         # each star pair gets the orientation of its group (format_distortion_inputs pairs all stars of each frame)
-        pair_counts = [len(matches) * (len(matches) - 1) // 2 for matches in hold_matches]
+        pair_counts = [len(matches) * (len(matches) - 1) // 2 for matches in distortion_matches]
         if sum(pair_counts) != first_stars.shape[1]:
             raise RuntimeError("boresight_calibration: expected {0} star pairs from the matches, format_distortion_inputs gave {1}"
                                .format(sum(pair_counts), first_stars.shape[1]))
         pair_northangles = np.repeat(group_northangles, pair_counts)
         distortion_coeffs, order = compute_distortion(first_stars, offsets, true_offsets, errs, platescale=avg_platescale, northangle=pair_northangles, fitorder=fitorder, initial_guess=initial_dist_guess,
                                                       clip_sigma=clip_sigma, clip_max_iterations=clip_max_iterations)
+        # beyond this distance from the centre of the polynomial the solution is an extrapolation
+        fitted_radius = max(float(np.max(np.hypot(np.asarray(matches['x']) - 512., np.asarray(matches['y']) - 512.)))
+                            for matches in distortion_matches if len(matches) > 1)
     else:
         # set default coeffs to produce zero distortion
         fitparams = (fitorder + 1)**2
         zero_dist = [0 for _ in range(fitorder+1)] + [500,] + [0 for _ in range(fitparams - fitorder - 2)] + [0,500] + [0 for _ in range(fitparams-2)]
         distortion_coeffs = np.array(zero_dist)
         order = fitorder
+        fitted_radius = -999.
 
     corr_pos_ra, corr_pos_dec = corrected_positions_boresight[reference_index]
     astromcal_data = np.concatenate((np.array([corr_pos_ra, corr_pos_dec, avg_platescale, avg_northangle, avg_ra, avg_dec]), np.array(distortion_coeffs), np.array([order])), axis=0)
@@ -1829,6 +1849,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
     for i, corr in enumerate(corrected_positions_boresight):
         name = 'F'+str(i)+'POS'
         avg_cal.ext_hdr[name] = tuple(corr)
+    avg_cal.ext_hdr['DISTRAD'] = (fitted_radius, 'max dist [pix] of fit stars from (512,512)')
         
     # update the history
     if int(frames_to_combine) == 1:
@@ -1854,6 +1875,11 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
     history_msg += ("; boresight from group {0} of {1} (FSMX, FSMY = {2:.1f}, {3:.1f}); north angle = its PA_APER + "
                     "{4:.4f} deg, the median offset from PA_APER over the groups"
                     .format(reference_index + 1, len(groups), *reference_fsm, northangle_offset))
+    if find_distortion and distortion_radius is not None:
+        history_msg += ("; distortion fitted without the {0} matched stars farther than {1} pixels from ({2}, {3})"
+                        .format(n_left_out, distortion_radius, center_x, center_y))
+    if find_distortion:
+        history_msg += "; distortion constrained by stars up to {0:.1f} pixels from (512, 512)".format(fitted_radius)
     astrom_cal_dataset = corgidrp.data.Dataset([avg_cal])
     astrom_cal_dataset.update_after_processing_step(history_msg)
     ## history message should be added to the input dataset(?)

@@ -705,6 +705,73 @@ def test_boresight_distortion_from_two_rolls():
         assert np.max(np.abs(distortion_map[212:812, 212:812])) < 0.1
 
 
+def _distortion_fit_inputs(monkeypatch, **keywords):
+    """Calibrate undistorted mock frames with a distortion fit and record the star pairs the fit is given.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): fixture used to wrap compute_distortion
+        keywords (dict): extra keywords for boresight_calibration
+
+    Returns:
+        tuple: the AstrometricCalibration and the (x, y) positions of both stars of every pair given to the fit, shape (2, 2, npairs)
+    """
+    fit_inputs = []
+    original = astrom.compute_distortion
+
+    def spy(pos1, meas_offset, *args, **kwargs):
+        fit_inputs.append(np.array([pos1, pos1 + meas_offset]))
+        return original(pos1, meas_offset, *args, **kwargs)
+
+    monkeypatch.setattr(astrom, "compute_distortion", spy)
+    frames = mocks.create_astrom_data(astrom.default_field_path, rotation=20., add_gauss_noise=False, vignette_radius=None)
+    astrom_cal = astrom.boresight_calibration(data.Dataset(list(frames)), astrom.default_field_path, find_threshold=25,
+                                              find_distortion=True, fitorder=1, **keywords)
+    return astrom_cal, fit_inputs[0]
+
+
+def test_distortion_radius_leaves_out_stars_beyond_it(monkeypatch):
+    """Stars beyond distortion_radius from distortion_center are not given to the distortion fit but still count for the
+    plate scale, north angle and boresight, the history says how many were left out, and DISTRAD records the largest
+    distance of the fitted stars from pixel (512, 512)."""
+    all_cal, all_pairs = _distortion_fit_inputs(monkeypatch)
+    center, radius = (531., 520.), 300.
+    cut_cal, cut_pairs = _distortion_fit_inputs(monkeypatch, distortion_radius=radius, distortion_center=center)
+    all_distances = np.hypot(all_pairs[:, 0] - center[0], all_pairs[:, 1] - center[1])
+    cut_distances = np.hypot(cut_pairs[:, 0] - center[0], cut_pairs[:, 1] - center[1])
+    assert np.max(all_distances) > radius
+    assert np.max(cut_distances) <= radius
+    assert 0 < cut_pairs.shape[-1] < all_pairs.shape[-1]
+    for cal, pairs in ((all_cal, all_pairs), (cut_cal, cut_pairs)):
+        fitted_radius = np.max(np.hypot(pairs[:, 0] - 512., pairs[:, 1] - 512.))
+        assert cal.ext_hdr['DISTRAD'] == pytest.approx(fitted_radius)
+    # the cut applies to the distortion fit only (the two runs differ by rounding in the mock frames)
+    assert cut_cal.platescale == pytest.approx(all_cal.platescale, rel=1e-9)
+    assert cut_cal.northangle == pytest.approx(all_cal.northangle, abs=1e-9)
+    np.testing.assert_allclose(cut_cal.boresight, all_cal.boresight, rtol=0, atol=1e-9)
+    history = " ".join(str(h) for h in cut_cal.ext_hdr['HISTORY']).replace(" ", "")
+    assert "farther than 300.0 pixels from (531.0, 520.0)".replace(" ", "") in history
+    assert "farther than" not in " ".join(str(h) for h in all_cal.ext_hdr['HISTORY'])
+    for distortion_map in astrom.transform_coeff_to_map(cut_cal.distortion_coeffs[:-1], 1, (1024, 1024)):
+        assert np.max(np.abs(distortion_map[312:712, 312:712])) < 0.1
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_distrad_without_distortion_fit(monkeypatch):
+    """Without a distortion fit DISTRAD is still written, as -999, so that every product has the keyword."""
+    dataset = _noisy_pointings([((0., 0.), (0., 0.))])
+    astrom_cal = _calibrate_stubbed(monkeypatch, dataset, lambda k, pa: pa + 0.25, lambda k: (0., 0.))
+    assert astrom_cal.ext_hdr['DISTRAD'] == -999.
+    assert "distortion" not in " ".join(str(h) for h in astrom_cal.ext_hdr['HISTORY'])
+
+
+def test_distortion_radius_must_be_positive():
+    """A distortion_radius of zero or less is refused before any source is measured."""
+    frames = mocks.create_astrom_data(astrom.default_field_path, add_gauss_noise=False, vignette_radius=None)
+    with pytest.raises(ValueError, match="distortion_radius"):
+        astrom.boresight_calibration(data.Dataset(list(frames)), astrom.default_field_path, find_threshold=25,
+                                     find_distortion=True, fitorder=1, distortion_radius=0.)
+
+
 def test_distortion_uses_the_orientation_of_each_pair():
     """Star pairs from frames at different rolls are fitted with their own north angle; one common angle cannot fit both."""
     rng = np.random.default_rng(3)
