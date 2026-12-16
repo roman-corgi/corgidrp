@@ -397,6 +397,7 @@ def test_read_field_catalog_explains_lfs_pointer(tmp_path):
 @pytest.mark.parametrize("num_pointings", [1, 2, 3])
 @pytest.mark.parametrize("position_angles", [(0., 0., 0.), (0., 90., 0.)])
 @pytest.mark.filterwarnings("ignore:Keyword (RA_APER|PA_APER) not identical across frames:RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:boresight_calibration. group:UserWarning")  # the stub ignores the roll
 def test_boresight_combining_preserves_pointing_order(monkeypatch, num_pointings,
                                                     position_angles):
     """Keep the first input pointing as the boresight after header grouping.
@@ -601,6 +602,132 @@ def test_reference_group_without_fsm_keywords_is_the_first():
         frame = data.Image(np.full((4, 4), float(value)), pri_hdr=primary_header, ext_hdr=extension_header)
         groups.append(data.Dataset([frame]))
     assert astrom.reference_group(groups) == 0
+
+
+def _calibrate_stubbed(monkeypatch, dataset, northangle, boresight, **keywords):
+    """Run boresight_calibration with frame grouping, with each group's north angle and boresight offset given per group.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): fixture to replace the source measurements
+        dataset (corgidrp.data.Dataset): input frames; each frame's data value is its group index
+        northangle (callable): north angle [deg] of a group, from its index and PA_APER
+        boresight (callable): on-sky boresight offset (east, north) [deg] of a group, from its index
+        keywords (dict): extra keywords for boresight_calibration
+
+    Returns:
+        corgidrp.data.AstrometricCalibration: the calibration product
+    """
+    pa_apers = {int(frame.data[0, 0]): frame.pri_hdr["PA_APER"] for frame in dataset}
+    monkeypatch.setattr(astrom, "find_source_locations", lambda image, **kwargs: None)
+    monkeypatch.setattr(astrom, "match_sources", lambda *args, **kwargs: Table())
+    monkeypatch.setattr(astrom, "compute_platescale_and_northangle",
+                        lambda image, **kwargs: (21.8, northangle(int(image[0, 0]), pa_apers[int(image[0, 0])])))
+    monkeypatch.setattr(astrom, "compute_boresight", lambda image, **kwargs: boresight(int(image[0, 0])))
+    keywords.setdefault("frames_to_combine", True)
+    return astrom.boresight_calibration(dataset, **keywords)
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER|PA_APER) not identical across frames:RuntimeWarning")
+def test_boresight_combines_north_angle_offsets_across_rolls(monkeypatch):
+    """Groups at rolls 30 deg apart share the north angle offset from PA_APER; the product holds the reference roll's
+    north angle and PA_APER, not the median of the absolute north angles."""
+    dataset = _noisy_pointings([((0., 0.), (0., 0.)), ((0., 0.), (500., 0.)), ((5., 0.), (0., 0.))])
+    for frame in dataset:
+        frame.pri_hdr["PA_APER"] = {0: 10., 1: 40., 2: 40.}[int(frame.data[0, 0])]
+    astrom_cal = _calibrate_stubbed(monkeypatch, dataset, lambda k, pa: pa + 0.25 + 0.01 * k, lambda k: (0., 0.))
+    assert astrom_cal.northangle == pytest.approx(10.26)
+    assert astrom_cal.pri_hdr["PA_APER"] == 10.
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_offset_comes_from_the_reference_pointing(monkeypatch):
+    """The boresight offset of a group includes its dither, so the stored offset is that of the reference group, not a
+    median over dithers and pointings."""
+    dataset = _noisy_pointings([((0., 0.), (-500., 0.)), ((0., 0.), (0., 0.)), ((9., 0.), (0., 0.)), ((9., 0.), (500., 0.))])
+    astrom_cal = _calibrate_stubbed(monkeypatch, dataset, lambda k, pa: pa + 0.25, lambda k: (1e-4 * (k + 1), -2e-4))
+    np.testing.assert_allclose(astrom_cal.avg_offset, [2e-4, -2e-4])
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_offset_is_the_median_over_frames_at_the_reference_pointing(monkeypatch):
+    """Without frame combining, the frames at the reference pointing are averaged and a dithered frame is left out."""
+    dataset = _noisy_pointings([((0., 0.), (0., 0.)), ((0., 0.), (500., 0.))], repeats=3)
+    order = iter(range(len(dataset)))
+    for frame in dataset:  # data value = frame index, so that each frame gets its own boresight offset
+        frame.data[:] = next(order)
+    offsets = {0: 1e-4, 2: 3e-4, 4: 5e-4, 1: 9e-4, 3: 9e-4, 5: 9e-4}  # even frames at FSM 0, odd ones dithered
+    astrom_cal = _calibrate_stubbed(monkeypatch, dataset, lambda k, pa: pa + 0.25, lambda k: (offsets[k], 0.),
+                                    frames_to_combine=False)
+    np.testing.assert_allclose(astrom_cal.avg_offset, [3e-4, 0.])
+
+
+def test_same_pointing():
+    """same_pointing compares roll, aperture pointing on the sky and FSM position, and skips unusable keywords."""
+    primary_header, extension_header, _, _, _ = mocks.create_default_L2b_headers()
+    primary_header["PA_APER"], primary_header["RA_APER"], primary_header["DEC_APER"] = 10., 80., -80.
+    reference = data.Image(np.zeros((4, 4)), pri_hdr=primary_header, ext_hdr=extension_header)
+
+    def frame(**changes):
+        image = reference.copy()
+        for key, value in changes.items():
+            (image.ext_hdr if key.startswith("FSM") else image.pri_hdr)[key] = value
+        return image
+
+    assert astrom.same_pointing(frame(), reference)
+    assert astrom.same_pointing(frame(PA_APER=370.05), reference)               # across the 360 deg wrap
+    assert not astrom.same_pointing(frame(PA_APER=10.5), reference)
+    # 0.5 arcsec on the sky at Dec -80 is 2.9 arcsec of RA
+    assert astrom.same_pointing(frame(RA_APER=80. + 2.5 / 3600), reference)
+    assert not astrom.same_pointing(frame(RA_APER=80. + 3.5 / 3600), reference)
+    assert not astrom.same_pointing(frame(FSMX=extension_header["FSMX"] + 22.), reference)
+    assert astrom.same_pointing(frame(FSMX="N/A"), reference)                   # not comparable, so not a difference
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_warns_about_inconsistent_groups(monkeypatch):
+    """A group whose north angle offset from PA_APER departs from the others is named in a warning."""
+    dataset = _noisy_pointings([((0., 0.), (0., 0.)), ((0., 0.), (500., 0.)), ((0., 0.), (-500., 0.))])
+    with pytest.warns(UserWarning, match="group.s. 3 of 3 differ"):
+        _calibrate_stubbed(monkeypatch, dataset, lambda k, pa: pa + 0.25 + (1. if k == 2 else 0.), lambda k: (0., 0.))
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (PA_APER|RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_distortion_from_two_rolls():
+    """boresight_calibration gives the pairs of frames at two rolls their own orientation, so undistorted mock frames at
+    rolls 40 deg apart give a distortion map of zero; with one common north angle the map would rotate both by 20 deg."""
+    frames = []
+    for rotation in (20., 60.):
+        frames += list(mocks.create_astrom_data(astrom.default_field_path, rotation=rotation, add_gauss_noise=False,
+                                                vignette_radius=None))
+    astrom_cal = astrom.boresight_calibration(data.Dataset(frames), astrom.default_field_path, find_threshold=25,
+                                              find_distortion=True, fitorder=1)
+    for distortion_map in astrom.transform_coeff_to_map(astrom_cal.distortion_coeffs[:-1], 1, (1024, 1024)):
+        assert np.max(np.abs(distortion_map[212:812, 212:812])) < 0.1
+
+
+def test_distortion_uses_the_orientation_of_each_pair():
+    """Star pairs from frames at different rolls are fitted with their own north angle; one common angle cannot fit both."""
+    rng = np.random.default_rng(3)
+    first, offsets, sky, angles = [], [], [], []
+    for northangle in (0., 40.):
+        stars = rng.uniform(100, 920, (20, 2))
+        for i in range(len(stars)):
+            for j in range(i + 1, len(stars)):
+                d = stars[j] - stars[i]
+                first.append(stars[i])
+                offsets.append(d)
+                # no distortion: the sky position angle is the detector angle (from +y towards -x) plus the north angle
+                sky.append([np.hypot(*d) * 21.8, np.degrees(np.arctan2(-d[0], d[1])) + northangle])
+                angles.append(northangle)
+    first, offsets, sky, angles = np.array(first).T, np.array(offsets).T, np.array(sky).T, np.array(angles)
+    sky[1, 0] += 5.  # one wrong pair, so that the clipping fits a subset of the pairs and their angles
+    identity = astrom.transform_coeff_to_map(astrom.compute_distortion(first, offsets, sky, np.ones_like(first), 21.8, 0.,
+                                                                       fitorder=1, clip_sigma=None)[0], 1, (1024, 1024))
+    coeffs, _ = astrom.compute_distortion(first, offsets, sky, np.ones_like(first), platescale=21.8, northangle=angles,
+                                          fitorder=1)
+    for fitted in astrom.transform_coeff_to_map(coeffs, 1, (1024, 1024)):
+        np.testing.assert_allclose(fitted, 0., atol=1e-4)
+    assert np.max(np.abs(identity[0])) > 10.
 
 
 CATALOG_EPOCH = Time(2015.5, format="jyear", scale="tcb")
