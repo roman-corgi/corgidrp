@@ -192,15 +192,18 @@ def distortion_correction(input_dataset, astrom_calibration):
                 im_data_single = im_data
                 im_err_single = im_err
 
-            imgsizeX, imgsizeY = im_data_single.shape
+            # The distortion fit is centered on detector pixel (512, 512), even after cropping.
+            gridy, gridx = np.indices(im_data_single.shape)
+            hdr = undistorted_data.ext_hdr
+            if 'DETPIX0X' in hdr:
+                beam = pol_idx if 'DETPIX1X' in hdr else 0
+                xorig = gridx + hdr[f'DETPIX{beam}X'] - 512
+                yorig = gridy + hdr[f'DETPIX{beam}Y'] - 512
+            else:
+                # Older split images have no detector origins. Keep their original centering.
+                xorig = gridx - im_data_single.shape[1] // 2
+                yorig = gridy - im_data_single.shape[0] // 2
 
-            # set image size to the largest axis if not square image
-            imgsize = np.max([imgsizeX, imgsizeY])
-
-            yorig, xorig = np.indices(im_data_single.shape)
-            y0, x0 = imgsize // 2, imgsize // 2
-            yorig -= y0
-            xorig -= x0
             ### compute the distortion map based on the calibration file passed in
             fitparams = (distortion_order + 1)**2
 
@@ -226,8 +229,7 @@ def distortion_correction(input_dataset, astrom_calibration):
             y_corr = y_corr.reshape(yorig.shape)
             distmapY = y_corr - yorig
 
-            # apply the distortion grid to the image indeces and map the image
-            gridx, gridy = np.meshgrid(np.arange(imgsize), np.arange(imgsize))
+            # Apply the offsets in local image coordinates.
             gridx = gridx - distmapX
             gridy = gridy - distmapY
 
