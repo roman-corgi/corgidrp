@@ -1576,7 +1576,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             positions can pull the polynomial; the plate scale, north angle and boresight still use them. None keeps all stars
             (Default: None)
         distortion_center (tuple of float, optional): Distortion fit only. The (x, y) pixel position from which distortion_radius is
-            measured; None is the centre of the polynomial, pixel (512, 512) (Default: None)
+            measured; None is the centre of the polynomial, 0-based pixel (512, 512) (Default: None)
 
     Returns:
         corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing image center coords in (RA,DEC), platescale, and north angle
