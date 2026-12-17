@@ -1619,7 +1619,7 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             positions can pull the polynomial; the plate scale, north angle and boresight still use them. None keeps all stars
             (Default: None)
         distortion_center (tuple of float, optional): Distortion fit only. The (x, y) pixel position from which distortion_radius is
-            measured; None is the centre of the polynomial, pixel (512, 512) (Default: None)
+            measured; None is the centre of the polynomial, 0-based pixel (512, 512) (Default: None)
         reference_pixel (array-like, optional): 0-based (x, y) pixel of the 1024 x 1024 L2b image whose RA and Dec are
             reported as the boresight, for example the acquisition pixel of a coronagraph mask. It is stored in the product
             as REFPIX_X/REFPIX_Y, which create_wcs reads. The RA/Dec comes from the linear solution (plate scale and north
