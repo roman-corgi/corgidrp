@@ -267,7 +267,7 @@ def _compute_od_for_file(entry, target, phot_method, phot_kwargs, ref_fpam_name,
 
 
 def process_bright_target(target, files, cal_factor, od_raster_threshold,
-                          phot_method="Aperture", phot_kwargs=None, gaussian_kernel_size=3):
+                          phot_method="Aperture", phot_kwargs=None, gaussian_kernel_size=3, flux_or_irr="flux"):
     """
     Process bright star files for one target to compute optical density (OD)
     and (x, y) centroids for each dithered observation.
@@ -284,6 +284,7 @@ def process_bright_target(target, files, cal_factor, od_raster_threshold,
         gaussian_kernel_size (int): Size of gaussian kernel used to make the PSF centroid algorithm more robust against noise.  
         phot_method (str): Photometry method to use ("Aperture" or "Gaussian").
         phot_kwargs (dict, optional): Dictionary of keyword arguments to forward to the photometry function.
+        flux_or_irr (str): Whether flux ('flux') or in-band irradiance ('irr') should be used.
     
     Returns:
         dict: A dictionary containing computed OD values, centroids, and other metadata.
@@ -299,20 +300,26 @@ def process_bright_target(target, files, cal_factor, od_raster_threshold,
     exptime          = first_hdr.get('EXPTIME')
 
     if type(cal_factor) == FluxcalFactor:
-        if cal_factor.ext_hdr['BUNIT'] != 'erg/(s * cm^2 * AA)/(photoelectron/s)':
+        if flux_or_irr == 'flux' and cal_factor.ext_hdr['BUNIT'] != 'erg/(s * cm^2 * AA)/(photoelectron/s)':
             raise ValueError("fluxcal factor should have unit: 'erg/(s * cm^2 * AA)/(photoelectron/s), not " + cal_factor.ext_hdr['BUNIT'])
+        if flux_or_irr == 'irr' and cal_factor.ext_hdr['BUNIT'] != 'erg/(s * cm^2)/(photoelectron/s)':
+            raise ValueError("fluxcal factor should have unit: 'erg/(s * cm^2)/(photoelectron/s), not " + cal_factor.ext_hdr['BUNIT'])
         cal_factor_value = cal_factor.fluxcal_fac
     else:
         cal_factor_value = cal_factor
         
     # Compute expected irr
-    # expected_irradiance_no_nd = compute_expected_band_irradiance(target, ref_cfam_name)
-    # expected_flux = expected_irradiance_no_nd / cal_factor_value
+    if flux_or_irr == "irr":
+        expected_irradiance_no_nd = compute_expected_band_irradiance(target, ref_cfam_name)
+        expected_flux = expected_irradiance_no_nd / cal_factor_value
     # Compute expected flux
-    expected_flux_no_nd = compute_expected_band_flux(target, ref_cfam_name)
-    expected_flux = expected_flux_no_nd / cal_factor_value
+    elif flux_or_irr == "flux":
+        expected_flux_no_nd = compute_expected_band_flux(target, ref_cfam_name)
+        expected_flux = expected_flux_no_nd / cal_factor_value
+    else:
+        raise ValueError("flux_or_irr parameter should be flux or irr, not" + flux_or_irr)
+    
     od_values, x_values, y_values = [], [], []
-
     for entry in files:
         od, x_center, y_center = _compute_od_for_file(entry, target, phot_method, 
                                                       phot_kwargs, common_fpam_name, 
@@ -526,7 +533,7 @@ def create_nd_filter_cal(stars_dataset,
         print(f"Processing bright target files: {target}")
         star_data = process_bright_target(target, files, cal_factor,
                                           od_raster_threshold, phot_method, 
-                                          phot_kwargs, gaussian_kernel_size=gaussian_kernel_size)
+                                          phot_kwargs, gaussian_kernel_size=gaussian_kernel_size, flux_or_irr = flux_or_irr)
         flux_results[target] = star_data
 
         od_var_flag = star_data['flag']
@@ -577,7 +584,8 @@ def create_nd_filter_cal(stars_dataset,
         return sweet_spot_dataset
     else:
         # if a new abs flux calibration is created, return that along with the ND filter calibration
-        fluxcal_data = FluxcalFactor(cal_factor.fluxcal_fac, err = cal_factor.fluxcal_err, pri_hdr = cal_factor.pri_hdr, ext_hdr = cal_factor.ext_hdr, input_dataset=dim_stars_dataset)
+        fluxcal_data = FluxcalFactor(cal_factor.fluxcal_fac, err = cal_factor.fluxcal_err, pri_hdr = cal_factor.pri_hdr, 
+                                     ext_hdr = cal_factor.ext_hdr, err_hdr = cal_factor.err_hdr, input_dataset=dim_stars_dataset)
         return Dataset([sweet_spot_dataset, fluxcal_data], allow_inhomogeneous_frames=True)
 
 
