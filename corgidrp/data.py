@@ -2132,10 +2132,12 @@ class AstrometricCalibration(Image):
         ext_hdr (astropy.io.fits.Header): the image extension header (required only if raw 2D data is passed in)
         
     Attrs:
-        boresight (np.array): the corrected RA/DEC [deg] position of the detector center
+        boresight (np.array): the corrected RA/DEC [deg] position of the reference pixel (see reference_pixel)
         platescale (float): the platescale value in [mas/pixel]
         northangle (float): the north angle value in [deg]
-        avg_offset (np.array): the average offset [deg] from the detector center
+        avg_offset (np.array): the on-sky offset (east, north) [deg] from the commanded pointing to the reference pixel
+        reference_pixel (np.array or None): 0-based detector (x, y) pixel of the boresight, from REFPIX_X/REFPIX_Y; None for
+            files made before these keywords existed, whose boresight is at 0-based (511, 511)
         distortion_coeffs (np.array): the array of legendre polynomial coefficients that describe the distortion map, where the last value of the array is the order of polynomial used
 
     """
@@ -2231,6 +2233,18 @@ class AstrometricCalibration(Image):
         if 'DATATYPE' not in self.ext_hdr or self.ext_hdr['DATATYPE'] != 'AstrometricCalibration':
             raise ValueError("File that was loaded was not an AstrometricCalibration file.")
         self.dq_hdr['COMMENT'] = 'DQ not meaningful for this calibration; just present for class consistency'
+
+    @property
+    def reference_pixel(self):
+        """
+        0-based detector (x, y) pixel whose RA/DEC is the boresight, or None if the file does not record it.
+
+        Returns:
+            np.ndarray or None: (x, y) pixel
+        """
+        if 'REFPIX_X' in self.ext_hdr and 'REFPIX_Y' in self.ext_hdr:
+            return np.array([self.ext_hdr['REFPIX_X'], self.ext_hdr['REFPIX_Y']], dtype=float)
+        return None
 
     def save(self, filedir=None, filename=None):
         """

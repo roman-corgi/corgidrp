@@ -8,6 +8,7 @@ import corgidrp.mocks as mocks
 import corgidrp.astrom as astrom
 import corgidrp.data as data
 import astropy.io.ascii as ascii
+import astropy.wcs
 from termcolor import cprint
 from astropy.coordinates import SkyCoord
 from astropy.table import Table, vstack
@@ -770,6 +771,73 @@ def test_distortion_radius_must_be_positive():
     with pytest.raises(ValueError, match="distortion_radius"):
         astrom.boresight_calibration(data.Dataset(list(frames)), astrom.default_field_path, find_threshold=25,
                                      find_distortion=True, fitorder=1, distortion_radius=0.)
+
+
+def _mock_wcs(dataset, platescale=21.8, northangle=20.):
+    """WCS the mock stars were placed with: the commanded pointing at 1-based pixel (512, 512).
+
+    Args:
+        dataset (corgidrp.data.Dataset): mock frames from create_astrom_data without an offset
+        platescale (float): plate scale of the mock [mas/pixel]
+        northangle (float): rotation of the mock [deg]
+
+    Returns:
+        astropy.wcs.WCS: the WCS
+    """
+    vert_ang = np.radians(northangle)
+    pc = np.array([[-np.cos(vert_ang), np.sin(vert_ang)], [np.sin(vert_ang), np.cos(vert_ang)]])
+    w = astropy.wcs.WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.cd = pc * (platescale * 0.001) / 3600.
+    w.wcs.crpix = [512., 512.]
+    w.wcs.crval = [dataset[0].pri_hdr["RA"], dataset[0].pri_hdr["DEC"]]
+    return w
+
+
+def test_boresight_at_reference_pixel(tmp_path):
+    """The boresight is the RA/Dec of the requested 0-based (x, y) pixel, recorded in REFPIX_X/REFPIX_Y.
+
+    Without the keyword it stays at 0-based (511, 511), the pixel used before, with the same result as giving that
+    pixel explicitly. The pixel survives saving and reading the product.
+    """
+    dataset = mocks.create_astrom_data(field_path=astrom.default_field_path, rotation=20, vignette_radius=None)
+    truth = _mock_wcs(dataset)
+    target = SkyCoord(dataset[0].pri_hdr["RA"], dataset[0].pri_hdr["DEC"], unit="deg")
+
+    default_cal = astrom.boresight_calibration(input_dataset=dataset, find_threshold=25)
+    explicit_cal = astrom.boresight_calibration(input_dataset=dataset, find_threshold=25, reference_pixel=(511, 511))
+    assert (default_cal.ext_hdr["REFPIX_X"], default_cal.ext_hdr["REFPIX_Y"]) == (511., 511.)
+    np.testing.assert_array_equal(default_cal.data, explicit_cal.data)
+
+    # an acquisition pixel given as (row, col) = (507, 528) is (x, y) = (528, 507)
+    astrom_cal = astrom.boresight_calibration(input_dataset=dataset, find_threshold=25, reference_pixel=(528., 507.))
+    np.testing.assert_array_equal(astrom_cal.reference_pixel, [528., 507.])
+    measured = SkyCoord(*astrom_cal.boresight, unit="deg")
+    assert measured.separation(truth.pixel_to_world(528., 507.)).to_value("mas") < 3.
+    # the offset from the commanded pointing leads to the same pixel
+    east, north = target.spherical_offsets_to(measured)
+    np.testing.assert_allclose(astrom_cal.avg_offset, [east.deg, north.deg], rtol=0, atol=1e-12)
+    # plate scale and north angle do not depend on the pixel
+    assert astrom_cal.platescale == default_cal.platescale and astrom_cal.northangle == default_cal.northangle
+    assert "at 0-based detector pixel (x, y) = (528.00, 507.00)" in "".join(astrom_cal.ext_hdr["HISTORY"])
+
+    astrom_cal.save(filedir=str(tmp_path), filename="ref_pixel_ast_cal.fits")
+    reloaded = data.AstrometricCalibration(str(tmp_path / "ref_pixel_ast_cal.fits"))
+    np.testing.assert_array_equal(reloaded.reference_pixel, [528., 507.])
+
+
+@pytest.mark.parametrize("bad_pixel", [(512.,), (1., 2., 3.), (np.nan, 512.), "EACQ"])
+def test_reference_pixel_must_be_two_finite_numbers(bad_pixel):
+    """A reference pixel that is not two finite numbers is refused before any source is measured."""
+    with pytest.raises(ValueError, match="reference_pixel"):
+        astrom.boresight_calibration(input_dataset=None, reference_pixel=bad_pixel)
+
+
+def test_reference_pixel_must_be_on_the_frame():
+    """A reference pixel outside the frame would extrapolate the linear solution and is refused."""
+    frames = mocks.create_astrom_data(astrom.default_field_path, add_gauss_noise=False, vignette_radius=None)
+    with pytest.raises(ValueError, match="outside the 1024 x 1024 frame"):
+        astrom.boresight_calibration(frames, reference_pixel=(512., 1100.))
 
 
 def test_distortion_uses_the_orientation_of_each_pair():
