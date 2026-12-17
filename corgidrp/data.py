@@ -623,7 +623,6 @@ class Image():
             self.filename = filename
         if filedir is not None:
             self.filedir = filedir
-
         if len(self.filename) == 0:
             raise ValueError("Output filename is not defined. Please specify!")
 
@@ -681,7 +680,7 @@ class Image():
                 parent_filenames.add(img.filename)
             elif getattr(img, "filepath", None):
                 parent_filenames.add(img.filepath)
-            # also check if this frame has parent frames. keep trakc of them too
+            # also check if this frame has parent frames. keep track of them too
             if 'DRPNFILE' in img.ext_hdr:
                 for j in range(img.ext_hdr['DRPNFILE']):
                     # Support FILE0- and FILE1- conventions, and deal with missing cards (for synthetic calibration products)
@@ -2332,7 +2331,8 @@ class FluxcalFactor(Image):
     """
     def __init__(self, data_or_filepath, err = None, pri_hdr=None, ext_hdr=None, err_hdr = None, input_dataset = None):
         if input_dataset is not None:
-            pri_hdr, ext_hdr, err_hdr, dq_hdr = corgidrp.check.merge_headers(
+            #use the merged headers of the input dataset
+            prihdr, exthdr, errhdr, dqhdr = corgidrp.check.merge_headers(
                 input_dataset,
                 any_true_keywords=['DESMEAR', 'CTI_CORR'],
                 invalid_keywords=[
@@ -2354,14 +2354,21 @@ class FluxcalFactor(Image):
                 ]
             )
             # run the image class constructor
-            super().__init__(data_or_filepath, err=err, pri_hdr=pri_hdr, ext_hdr=ext_hdr, err_hdr=err_hdr, dq_hdr=dq_hdr)
+            super().__init__(data_or_filepath, err=err, pri_hdr=prihdr, ext_hdr=exthdr, err_hdr=errhdr, dq_hdr=dqhdr)
         else:
             super().__init__(data_or_filepath, err=err, pri_hdr=pri_hdr, ext_hdr=ext_hdr, err_hdr=err_hdr)
         # if filepath passed in, just load in from disk as usual
-        
-                # if this is a new FluxcalFactors file, we need to bookkeep it in the header
+        # if this is a new FluxcalFactors file, we need to bookkeep it in the header
         # b/c of logic in the super.__init__, we just need to check this to see if it is a new FluxcalFactors file
-        if ext_hdr is not None:
+        
+        if isinstance(data_or_filepath, str):
+            # double check that this is actually a FluxcalFactor file that got read in
+            # since if only a filepath was passed in, any file could have been read in
+            if 'DATATYPE' not in self.ext_hdr:
+                raise ValueError("File that was loaded was not a FluxcalFactor file.")
+            if self.ext_hdr['DATATYPE'] != 'FluxcalFactor':
+                raise ValueError("File that was loaded was not a FluxcalFactor file.")
+        else:
             if input_dataset is None:
                 raise ValueError("This appears to be a new FluxcalFactor. The dataset of input files needs to be passed \
                                  in to the input_dataset keyword to record history of this FluxcalFactor file.")
@@ -2382,9 +2389,20 @@ class FluxcalFactor(Image):
                 orig_input_filename=latest_filename.split(".fits")[0]
 
             self.ext_hdr['DATATYPE'] = 'FluxcalFactor' # corgidrp specific keyword for saving to disk
-            # JM: moved the below to fluxcal.py since it varies depending on the method
-            #self.ext_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
-            #self.err_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
+            # JM: moved the assignment of units to fluxcal.py since it varies depending on the method, if not it uses the default flux unit
+            if ext_hdr is not None:
+                if 'BUNIT' in ext_hdr and ext_hdr['BUNIT'].startswith('erg'):
+                    self.ext_hdr['BUNIT'] = ext_hdr['BUNIT']
+                else:
+                    self.ext_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
+            else:
+                self.ext_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
+            if err_hdr is not None:
+                if 'BUNIT' in err_hdr and err_hdr['BUNIT'].startswith('erg'):
+                    self.err_hdr['BUNIT'] = err_hdr['BUNIT']
+                else:
+                    self.err_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
+
             # add to history
             self.ext_hdr['HISTORY'] = "Flux calibration file created"
 
@@ -2423,65 +2441,11 @@ class FluxcalFactor(Image):
             self.filter = self.ext_hdr['CFAMNAME']
         else:
             raise ValueError('The FluxcalFactor calibration has no filter keyword CFAMNAME in the header')
-
-
-        if isinstance(data_or_filepath, str):
-            # double check that this is actually a FluxcalFactor file that got read in
-            # since if only a filepath was passed in, any file could have been read in
-            if 'DATATYPE' not in self.ext_hdr:
-                raise ValueError("File that was loaded was not a FluxcalFactor file.")
-            if self.ext_hdr['DATATYPE'] != 'FluxcalFactor':
-                raise ValueError("File that was loaded was not a FluxcalFactor file.")
             
         # make some attributes to be easier to use
         self.fluxcal_fac = self.data[0]
         self.fluxcal_err =  self.err[0]
-
-        # if this is a new FluxcalFactors file, we need to bookkeep it in the header
-        # b/c of logic in the super.__init__, we just need to check this to see if it is a new FluxcalFactors file
-        if ext_hdr is not None:
-            if input_dataset is None:
-                if 'DRPNFILE' not in ext_hdr:
-                    # error check. this is required in this case
-                    raise ValueError("This appears to be a new FluxcalFactor. The dataset of input files needs to be passed \
-                                     in to the input_dataset keyword to record history of this FluxcalFactor file.")
-                else:
-                    pass
-            else:
-                # log all the data that went into making this calibration file
-                self._record_parent_filenames(input_dataset)
-                # pull latest timestamp from all frames using SCTSRT (new standard)
-                sctsrt_values=[frame.ext_hdr.get('SCTSRT') for frame in input_dataset if frame.ext_hdr.get('SCTSRT') is not None]
-                if len(sctsrt_values) == len(input_dataset):
-                    # if SCTSRT present, use it
-                    latest_frame=max(enumerate(input_dataset),key=lambda item:(str(item[1].ext_hdr['SCTSRT']), item[0]))[1]
-                else:
-                    # if not, use timestamp from filename
-                    latest_frame=max(enumerate(input_dataset),key=lambda item:(next((name.split('_')[2] for name in [item[1].filename, item[1].pri_hdr.get('FILENAME')] if name and len(name.split('_')) > 2), ''), item[0]))[1]
-                # use latest frame filename to rename
-                latest_filename=latest_frame.filename or latest_frame.pri_hdr['FILENAME']
-                # remove .fits extension
-                orig_input_filename=latest_filename.split(".fits")[0]
-
-            self.ext_hdr['DATATYPE'] = 'FluxcalFactor' # corgidrp specific keyword for saving to disk
-            # JM: moved the below to fluxcal.py since it varies depending on the method
-            #self.ext_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
-            #self.err_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
-            # add to history
-            self.ext_hdr['HISTORY'] = "Flux calibration file created"
-
-            # Enforce data level = CAL
-            self.ext_hdr['DATALVL']    = 'CAL'
-
-            # use the start date for the filename by default
-            self.filedir = "."
-            # slight hack for old mocks not in the standard filename format
-            if input_dataset is not None:
-                self.filename = "{0}_abf_cal.fits".format(orig_input_filename)
-                self.filename = re.sub(r'_(?:l[0-9][ab_]|im\d+)', '', self.filename)
-            else:
-                self.filename = re.sub(r'\.fits$', '_abf_cal.fits', self.pri_hdr['FILENAME'])
-            self.pri_hdr['FILENAME'] = self.filename
+        
 
 class SpecFluxCal(Image):
     """
@@ -2587,45 +2551,6 @@ class SpecFluxCal(Image):
         self.wave_err = self.err[0,0,:]
         self.specflux_dq = self.dq[0]
 
-        # if this is a new SpecFluxCal file, we need to bookkeep it in the header
-        # b/c of logic in the super.__init__, we just need to check this to see if it is a new SpecFluxCal file
-        if ext_hdr is not None:
-            if input_dataset is None:
-                raise ValueError("This appears to be a new SpecFluxCal. The dataset of input files needs to be passed \
-                                     in to the input_dataset keyword to record history of this SpecFluxCal file.")
-            else:
-                # log all the data that went into making this calibration file
-                self._record_parent_filenames(input_dataset)
-                # pull latest timestamp from all frames using SCTSRT (new standard)
-                sctsrt_values=[frame.ext_hdr.get('SCTSRT') for frame in input_dataset if frame.ext_hdr.get('SCTSRT') is not None]
-                if len(sctsrt_values) == len(input_dataset):
-                    # if SCTSRT present, use it
-                    latest_frame=max(enumerate(input_dataset),key=lambda item:(str(item[1].ext_hdr['SCTSRT']), item[0]))[1]
-                else:
-                    # if not, use timestamp from filename
-                    latest_frame=max(enumerate(input_dataset),key=lambda item:(next((name.split('_')[2] for name in [item[1].filename, item[1].pri_hdr.get('FILENAME')] if name and len(name.split('_')) > 2), ''), item[0]))[1]
-                # use latest frame filename to rename
-                latest_filename=latest_frame.filename or latest_frame.pri_hdr['FILENAME']
-                # remove .fits extension
-                orig_input_filename=latest_filename.split(".fits")[0]
-  
-            self.ext_hdr['DATATYPE'] = 'SpecFluxCal' # corgidrp specific keyword for saving to disk
-            self.ext_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s/bin)'
-            self.err_hdr['BUNIT'] = 'erg/(s * cm^2 * AA)/(photoelectron/s/bin)'
-            # add to history
-            self.ext_hdr['HISTORY'] = "Spectral flux calibration file created"
-
-            # Enforce data level = CAL
-            self.ext_hdr['DATALVL']    = 'CAL'
-            self.ext_hdr['DRPVERSN'] =  corgidrp.__version__
-            self.ext_hdr['DRPCTIME'] =  time.Time.now().isot
-            
-            # use the start date for the filename by default
-            self.filedir = "."
-            # slight hack for old mocks not in the standard filename format
-            self.filename = "{0}_sfl_cal.fits".format(orig_input_filename)
-            self.filename = re.sub(r'_(?:l[0-9][ab_]|im\d+)', '', self.filename)
-            self.pri_hdr['FILENAME'] = self.filename
 
 class SlitTransmission(Image):
     """
