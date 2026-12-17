@@ -2,6 +2,7 @@ import numpy as np
 import os
 import astropy.units as u
 import astropy.wcs as wcs
+import astropy.io.fits as fits
 import pytest
 from astropy.coordinates import SkyCoord
 from corgidrp import data, mocks, astrom
@@ -10,6 +11,7 @@ from corgidrp.l2b_to_l3 import create_wcs
 LMC_TARGET = (80.553428801, -69.514096821)
 # 0-based pixels at which a WCS is compared with the truth: the center and four points 300 px away
 TEST_PIXELS = np.array([[511., 511.], [211., 211.], [811., 211.], [211., 811.], [811., 811.]])
+WCS_KEYWORDS = ['CTYPE1', 'CTYPE2', 'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2', 'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2']
 
 
 def cd_matrix(platescale, northangle):
@@ -71,7 +73,8 @@ def max_separation_mas(header, reference_wcs):
     Returns:
         float: Largest separation [mas]
     """
-    header_wcs = wcs.WCS(header)
+    # only the WCS keywords: the full L2b header has cards whose comments astropy truncates with a warning
+    header_wcs = wcs.WCS(fits.Header([(key, header[key]) for key in WCS_KEYWORDS]))
     return np.max(header_wcs.pixel_to_world(*TEST_PIXELS.T).separation(reference_wcs.pixel_to_world(*TEST_PIXELS.T)).to_value(u.mas))
 
 def test_create_wcs():
