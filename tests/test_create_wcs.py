@@ -63,6 +63,19 @@ def true_wcs(target, platescale, northangle, boresight_pix):
     return tan_wcs(cd_matrix(platescale, northangle), np.array([512., 512.]) - boresight_pix, target)
 
 
+def header_to_wcs(header):
+    """The WCS of a header, read from its WCS keywords only.
+
+    Args:
+        header (astropy.io.fits.Header): Header with the WCS
+
+    Returns:
+        astropy.wcs.WCS: the WCS
+    """
+    # the full L2b header has cards whose comments astropy truncates with a warning
+    return wcs.WCS(fits.Header([(key, header[key]) for key in WCS_KEYWORDS]))
+
+
 def max_separation_mas(header, reference_wcs):
     """Largest sky separation between the WCS in a header and a reference WCS over TEST_PIXELS.
 
@@ -73,8 +86,7 @@ def max_separation_mas(header, reference_wcs):
     Returns:
         float: Largest separation [mas]
     """
-    # only the WCS keywords: the full L2b header has cards whose comments astropy truncates with a warning
-    header_wcs = wcs.WCS(fits.Header([(key, header[key]) for key in WCS_KEYWORDS]))
+    header_wcs = header_to_wcs(header)
     return np.max(header_wcs.pixel_to_world(*TEST_PIXELS.T).separation(reference_wcs.pixel_to_world(*TEST_PIXELS.T)).to_value(u.mas))
 
 def test_create_wcs():
@@ -263,7 +275,7 @@ def test_create_wcs_uses_stored_reference_pixel():
 
     # without the boresight offset the commanded pointing lands on the detector center, whatever pixel is reported
     unshifted = create_wcs(make_frames([LMC_TARGET], [0.]), astrom_cal, apply_boresight_offset=False)[0]
-    landed = wcs.WCS(unshifted.ext_hdr).pixel_to_world(511., 511.)
+    landed = header_to_wcs(unshifted.ext_hdr).pixel_to_world(511., 511.)
     assert landed.separation(SkyCoord(*LMC_TARGET, unit='deg')).to_value(u.mas) < 0.01
 
     del astrom_cal.ext_hdr['REFPIX_X'], astrom_cal.ext_hdr['REFPIX_Y']
@@ -297,7 +309,7 @@ def test_reference_pixel_does_not_change_the_wcs():
             frame.pri_hdr['PA_APER'] = astrom_cal.pri_hdr['PA_APER'] + roll
         headers.append(create_wcs(science, astrom_cal)[0].ext_hdr)
         assert max_separation_mas(headers[-1], truth) < 2.
-    assert max_separation_mas(headers[1], wcs.WCS(headers[0])) < 0.01
+    assert max_separation_mas(headers[1], header_to_wcs(headers[0])) < 0.01
 
 
 if __name__ == "__main__":
