@@ -1963,7 +1963,6 @@ def combine_polarization_states(input_dataset,
                                 svd_threshold=1e-5,
                                 use_wcs=True,
                                 rot_center='im_center',
-                                reference_star_dataset=None,
                                 measure_klip_thrupt=True,
                                 measure_1d_core_thrupt=True,
                                 cand_locs=None,
@@ -1978,7 +1977,9 @@ def combine_polarization_states(input_dataset,
     TODO: determine how to propagate DQ extension through matrix inversion
 
     Args:
-        input_dataset (corgidrp.data.Dataset): a dataset of polarimetric Images (L3-level), should be of the same size and same target
+        input_dataset (corgidrp.data.Dataset): L3 polarimetric images of the same size. The
+            science images should be of the same target. Frames with PSFREF=True in the
+            primary header are used only for PSF subtraction on Stokes I.
         system_mueller_matrix_cal (corgidrp.data.MuellerMatrix): mueller matrix calibration of the instrument
         svd_threshold (float, optional): The threshold for singular values in the SVD inversion. Defaults to 1e-5 (semi-arbitrary).
         use_wcs (bool, optional): Uses WCS coordinates to rotate northup, defaults to true. If false, uses PA_APER header instead.
@@ -1986,8 +1987,6 @@ def combine_polarization_states(input_dataset,
             or manual coordinate (x,y). 'im_center' uses the center of the image. 'starloc' refers to 'STARLOCX' and 'STARLOCY' in the header.
         ct_calibration (corgidrp.data.CoreThroughputCalibration, optional): For PSF Subtraction. core throughput calibration object. Required 
             if measuring KLIP throughput or 1D core throughput. Defaults to None.
-        reference_star_dataset (corgidrp.data.Dataset, optional): For PSF Subtraction. a dataset of Images of the reference 
-            star. If not provided, references will be searched for in the input dataset.
         measure_klip_thrupt (bool, optional): For PSF Subtraction. Whether to measure KLIP throughput via injection-recovery. Separations 
             and throughput levels for each separation and KL mode are saved in Dataset[0].hdu_list['KL_THRU']. 
             Defaults to False.
@@ -2005,9 +2004,7 @@ def combine_polarization_states(input_dataset,
         num_processes (int): For PSF Subtraction. number of processes for parallelizing the PSF subtraction
         klip_kwargs: For PSF Subtraction. Additional keyword arguments to be passed to pyKLIP fm.klip_dataset, as defined `here <https://pyklip.readthedocs.io/en/latest/pyklip.html#pyklip.fm.klip_dataset>`. 
             'mode', e.g. ADI/RDI/ADI+RDI, is chosen autonomously if not specified. 'annuli' defaults to 1. 'annuli_spacing' 
-            defaults to 'constant'. 'subsections' defaults to 1. 'movement' defaults to 1. 'numbasis' defaults to [1] if no
-            reference star dataset is provided, and [len(reference_star_dataset)] otherwise, numbasis must be of length 1 only
-            for this step function.
+            defaults to 'constant'. 'subsections' defaults to 1. 'movement' defaults to 1. 'numbasis' defaults to 1 if not specified.
 
     Returns:
         corgidrp.data.Dataset: Dataset consisting of a 4xnxm on-sky Stokes datacube, where the first dimension corresponds to IQUV
@@ -2015,7 +2012,7 @@ def combine_polarization_states(input_dataset,
     """
 
     dataset = input_dataset.copy()
-    # construct total intensity for PSF subtraction
+    # construct total intensity from all science and reference frames for PSF subtraction
     total_intensity_frames = []
     for frame in dataset:
         # check that the data is at the L3 level, and only polarimetric observations are inputted
@@ -2041,30 +2038,6 @@ def combine_polarization_states(input_dataset,
                                          dq_hdr=frame.dq_hdr.copy())
         total_intensity_img.filename = frame.pri_hdr['FILENAME']
         total_intensity_frames.append(total_intensity_img)
-    # add reference star dataset to total intensity dataset as well for psf subtraction
-    if reference_star_dataset is not None:
-        ref_data = reference_star_dataset.copy()
-        for frame in ref_data:
-            # sum polarized slices if reference data is taken with wollaston in place
-            if frame.ext_hdr['DPAMNAME'] in ['POL0', 'POL45']:
-                # sum orthogonal polarization axis to obtain total intensity
-                total_intensity_data = frame.data[0] + frame.data[1]
-                # error propagation
-                total_intensity_err = np.sqrt(frame.err[:,0,:,:]**2 + frame.err[:,1,:,:]**2)
-                # dq propagation with bitwise or
-                total_intensity_dq = frame.dq[0] | frame.dq[1]
-                # construct image
-                total_intensity_img = data.Image(total_intensity_data,
-                                                pri_hdr=frame.pri_hdr.copy(),
-                                                ext_hdr=frame.ext_hdr.copy(),
-                                                err=total_intensity_err,
-                                                err_hdr=frame.err_hdr.copy(),
-                                                dq=total_intensity_dq,
-                                                dq_hdr=frame.dq_hdr.copy())
-                total_intensity_img.filename = frame.pri_hdr['FILENAME']
-                total_intensity_frames.append(total_intensity_img)
-            else:
-                total_intensity_frames.append(frame)
     total_intensity_dataset = data.Dataset(total_intensity_frames)
 
     for frame in total_intensity_dataset:
@@ -2078,15 +2051,9 @@ def combine_polarization_states(input_dataset,
             # raise error if multiple KL basis is passed in
             raise ValueError('Only one KL basis should be used for PSF subtraction')
     else:
-        # set default values is numbasis is not passed into klip_kwargs
-        if reference_star_dataset is None:
-            # default to one if no reference star dataset is provided
-            klip_kwargs['numbasis'] = 1
-        else:
-            # set to the length of the reference star dataset if one is provided
-            klip_kwargs['numbasis'] = len(reference_star_dataset)
+        klip_kwargs['numbasis'] = 1
 
-    # perform PSF subtraction on total intensity
+    # perform PSF subtraction on total intensity using PSFREF to identify reference frames
     with warnings.catch_warnings():
         # suppress astropy warnings
         warnings.filterwarnings('ignore', category=VerifyWarning)
@@ -2103,12 +2070,13 @@ def combine_polarization_states(input_dataset,
                                                     num_processes=num_processes,
                                                     **klip_kwargs)
     psf_subtracted_intensity = psf_subtracted_dataset.frames[0]
-    # derotate input polarimetric data to North-up East-left
+    # Only science frames constrain the target's polarization.
+    science_frames = [frame for frame in dataset if not frame.pri_hdr.get('PSFREF', False)]
     with warnings.catch_warnings():
         # suppress astropy warnings
         warnings.filterwarnings('ignore', category=VerifyWarning)
         warnings.filterwarnings('ignore', category=FITSFixedWarning)
-        derotated_dataset = northup(dataset, use_wcs=use_wcs, rot_center=rot_center)
+        derotated_dataset = northup(data.Dataset(science_frames), use_wcs=use_wcs, rot_center=rot_center)
 
     # construct polarimetric measurement matrix and output intensity vector
     dataset_size = len(derotated_dataset)
@@ -2190,7 +2158,7 @@ def combine_polarization_states(input_dataset,
                               err=output_err,
                               err_hdr=err_hdr)
     
-    output_frame.filename = dataset.frames[-1].filename
+    output_frame.filename = science_frames[-1].filename
     output_frame.pri_hdr['FILENAME'] = output_frame.filename
 
     updated_dataset = data.Dataset([output_frame])
