@@ -651,6 +651,13 @@ def desmear(input_dataset, detector_params, detector_regions=None, auto_decide=F
             # List of bin values where the histogram has a miminum
             binVal = binCenter[1:-1][bV]
 
+            try: # use measured gain if available
+                emgain = frames_data[i].ext_hdr['EMGAIN_M']
+            except:
+                if frames_data[i].ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
+                    emgain = frames_data[i].ext_hdr['EMGAIN_A']
+                else: # otherwise use commanded EM gain
+                    emgain = frames_data[i].ext_hdr['EMGAIN_C']
             # Choose the first minimum as the threshold. this will be the lowest
             # intensity value above the background intensity level. All pixels
             # with greater intensity must be "signal". 
@@ -660,7 +667,7 @@ def desmear(input_dataset, detector_params, detector_regions=None, auto_decide=F
             # If binVal is empty, the histogram has no minima except at an endpoint. 
             else:
                 data_signal = image_data
-            if np.mean(data_signal) >= rn_factor * rn:
+            if np.mean(data_signal) >= rn_factor * rn/emgain: # rn/emgain since frames have already been divided by EM gain
                 desmear_flag = True
             else:
                 desmear_flag = False
