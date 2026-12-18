@@ -1044,6 +1044,8 @@ def test_median_filter_mode():
     image[7,0] = fwcem/8.7 
     sat_mask[7,0] = 32
     cosmic_mask[7,0] = 128
+    # tail trail from the saturation
+    cosmic_mask[7,1:3] = 128
 
     # another cosmic ray, non-saturating (to be detected when median_filter_mode = 2
     image[3:5, 5:7] = fwcem/8.7/13
@@ -1076,8 +1078,10 @@ def test_median_filter_mode():
 
     # non-saturating CR not caught
     assert not (np.array_equal(dataset_masked1[0].dq[:, 5:], check_mask[:, 5:]))
+    assert not (np.array_equal(dataset_masked1[0].dq[8, 3:5], check_mask[8, 3:5]))
     # everything else caught except for tail trail
-    assert (np.array_equal(dataset_masked1[0].dq[6:, :3], check_mask[6:, :3]))
+    assert (np.array_equal(dataset_masked1[0].dq[7, 0], check_mask[7, 0]))
+    assert (np.array_equal(dataset_masked1[0].dq[8, :3], check_mask[8, :3]))
     assert not (np.array_equal(dataset_masked1[0].dq[-2, 3:5], check_mask[-2, 3:5]))
 
     # all will get caught this time 
@@ -1106,6 +1110,8 @@ def test_cosm_tail_auto():
     image[7,0] = fwcem/8.7 
     sat_mask[7,0] = 32
     cosmic_mask[7,0] = 128
+    # tail trail from the saturation
+    cosmic_mask[7,1:3] = 128
 
     check_mask = sat_mask + cosmic_mask
 
@@ -1125,7 +1131,8 @@ def test_cosm_tail_auto():
     assert np.array_equal(dataset_masked1[0].dq, dataset_masked2[0].dq)
 
     # equal arrays up to the tail trail part
-    assert (np.array_equal(dataset_masked1[0].dq[:, :3], check_mask[:, :3]))
+    assert (np.array_equal(dataset_masked1[0].dq[7, 0], check_mask[7, 0]))
+    assert (np.array_equal(dataset_masked1[0].dq[8, :3], check_mask[8, :3]))
     # now the dq should be masked according to auto-selected tail length
     # Tail trail would begin at end of CR which was above threshold, so the 33-long tail begins at 3, not at 5 (where our physical tail ends) 
 
@@ -1161,6 +1168,8 @@ def test_cosm_thresh():
     image[7,0] = fwcem/8.7 
     sat_mask[7,0] = 32
     cosmic_mask[7,0] = 128
+    # tail trail from the saturation
+    cosmic_mask[7,1:3] = 128
 
     # another cosmic ray, non-saturating (to be detected when median_filter_mode = 2
     image[3:5, 5:7] = fwcem/8.7/13
