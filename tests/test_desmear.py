@@ -151,6 +151,17 @@ def test_desmear():
     dataset_desmear = desmear(dataset_smeared, detector_params, auto_decide=True, rn_factor=1.5)
     # desmearing should have happened (use slightly higher tolerance than before b/c all pixels multiplied by k gain  
     assert(np.max(np.abs(dataset_desmear.all_data[0] - unsmeared_frame*kgain)) < 3e-7)
+    
+    # Now test case where EM gain > 1.  If EM gain is big, read noise becomes less significant relative to the signal, and auto_decide will desmear.
+    dataset_smeared[0].ext_hdr['EMGAIN_M'] = 10 # set EM gain 
+    dataset_desmear = desmear(dataset_smeared, detector_params, auto_decide=True, rn_factor=5)
+    # now effective read noise is read noise/10, so desmearing should happen here:
+    assert(np.max(np.abs(dataset_desmear.all_data[0] - unsmeared_frame*kgain)) < 3e-7)
+    # but if EM gain division not found in HISTORY, effective read noise should be the same as the original read noise, and desmearing will not happen in this case here.
+    dataset_smeared[0].ext_hdr['HISTORY'] = ''
+    dataset_desmear = desmear(dataset_smeared, detector_params, auto_decide=True, rn_factor=5)
+    assert np.array_equal(dataset_desmear[0].data, dataset_smeared[0].data)
+    assert dataset_desmear[0].ext_hdr['DESMEAR'] == False
 
     print('Passed')
 if __name__ == '__main__':
