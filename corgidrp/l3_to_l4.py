@@ -264,6 +264,38 @@ def distortion_correction(input_dataset, astrom_calibration):
     return undistorted_dataset
 
 
+def _combine_spot_frames(frames, beam, k_sigma):
+    """
+    Clipped mean and variance of one group of satellite-spot frames.
+
+    Args:
+        frames (list of corgidrp.data.Image): Frames of one group.
+        beam (int or None): Polarimetric beam (first axis of the data) to use, or None for 2D data.
+        k_sigma (float): Clipping threshold passed to ``star_center.combine_satellite_spot_group``.
+
+    Returns:
+        tuple:
+            numpy.ndarray: Mean image.
+
+            numpy.ndarray: Variance of the mean image.
+    """
+    def select(array):
+        return array if beam is None else array[beam]
+
+    images = np.array([select(frame.data) for frame in frames])
+    bad_pixels = np.array([select(frame.dq) for frame in frames]) != 0
+    # The noise model works in electrons per frame; L3 data are in electrons per second.
+    exptime = np.array([float(frame.ext_hdr['EXPTIME']) if str(frame.ext_hdr.get('BUNIT', '')).endswith('/s')
+                        else 1.0 for frame in frames])
+    em_gain = np.array([star_center.em_gain_from_header(frame.ext_hdr) for frame in frames])
+    read_noise = np.array([float(frame.ext_hdr.get('RN', -999.)) for frame in frames])
+    if np.any(read_noise <= 0):
+        warnings.warn("RN missing from the header; the read-noise variance is set to 1 electron**2 per frame.")
+        # (RN / g)**2 = 1 electron**2 keeps the weights finite where the signal is zero.
+        read_noise = np.where(read_noise > 0, read_noise, np.maximum(em_gain, 1.0))
+    return star_center.combine_satellite_spot_group(images, bad_pixels, exptime, em_gain, read_noise, k_sigma)
+
+
 def find_star(input_dataset,
               star_coordinate_guess=None,
               thetaOffsetGuess=0,
@@ -271,7 +303,9 @@ def find_star(input_dataset,
               drop_satspots_frames=True,
               subtract_no_offset_frames=True,
               pri_split_keywords = None,
-              ext_split_keywords = None):
+              ext_split_keywords = None,
+              spot_fit_method="gaussian",
+              spot_clip_sigma=5.0):
     """
     Determines the star position within a coronagraphic dataset by analyzing frames that
     contain satellite spots (indicated by ``SATSPOTS=1`` in the image header). The
@@ -300,14 +334,43 @@ def find_star(input_dataset,
     offset (spot-bearing) frames and ``img_ref`` is set to zeros (no background
     subtraction). No three-group structure is assumed or required.
 
+    With ``spot_fit_method="gaussian"`` (default), each group of frames is combined per
+    pixel with a clipped mean: frames with DQ set or a non-finite value are left out, and so
+    are frames more than ``spot_clip_sigma`` standard deviations from the group median, with
+    the standard deviation from the EMCCD noise model in
+    ``star_center.frame_variance_model``. This removes cosmic rays and flickering pixels that
+    the DQ array does not flag. The spot image is (mean(+) + mean(-))/2 - mean(no-offset),
+    with its variance propagated from the noise model. The noise model uses ``EXPTIME``, the
+    EM gain (``EMGAIN_M``, else ``EMGAIN_A`` if positive, else ``EMGAIN_C``) and the read noise
+    ``RN`` from the extension header; if ``RN`` is missing or not positive, a floor of one
+    electron squared per frame replaces the read-noise term. Each spot is then fitted with a
+    circular Gaussian weighted by the inverse variance (``star_center.fit_satellite_spot``),
+    and the star is the inverse-covariance-weighted mean of the midpoints of opposite spots
+    (``star_center.star_center_from_spot_fits``). Spots made noisy by a disk or a bright
+    background therefore count for little, and the midpoints do not depend on the spot
+    separation or the pattern angle.
+
+    With ``spot_fit_method="aperture"``, the previous estimator is used: the medians of the
+    frame groups, and a grid search for the position that maximises the flux summed in
+    apertures at the nominal spot positions. NaN pixels are left out of the sums.
+
     The star's (x, y) location is stored in each frame's extension header under
-    ``STARLOCX`` and ``STARLOCY``.
+    ``STARLOCX`` and ``STARLOCY``, and its 1-sigma uncertainty per axis under ``STARLERR``
+    (the square root of the mean of the x and y variances, which does not change when
+    later steps rotate the image; -999 for the aperture method, which gives no uncertainty).
+    ``STARLERR`` includes photon, EM-gain and read noise, not pointing jitter between frames
+    or the noise correlation from ``distortion_correction``. For polarimetric data it is the
+    uncertainty of the star in the first beam; the uncertainty of the shift applied to the
+    second beam is written to HISTORY.
 
     In case of polarimetric data, the star location is estimated on the first slice and
     the second slice is aligned on it. POL 0 and POL 45 are processed independantly
 
     You can replace many of the default settings for by adjusting the satellite_spot_parameters
     dictionary. You only need to replace the parameters of interest and the rest will stay as defaults.
+
+    The Gaussian fit uses ``spotSepPix``, ``probeRotVecDeg`` and ``roiRadiusPix`` of the
+    ``offset`` section; ``roiRadiusPix`` rounded up is the half-width of the fitting box.
 
     satellite_spot_parameters of the form:
          offset : dict
@@ -390,6 +453,13 @@ def find_star(input_dataset,
         ext_split_keywords (list of str, optional):
             List of extension header keywords to use for splitting the dataset into subsets.
             If None, defaults to ['DPAMNAME']. Defaults to None.
+        spot_fit_method (str, optional):
+            ``"gaussian"`` for the variance-weighted Gaussian fit of each spot, or
+            ``"aperture"`` for the previous aperture-sum estimator. Defaults to ``"gaussian"``.
+        spot_clip_sigma (float, optional):
+            Threshold, in standard deviations of the noise model, beyond which a frame is
+            left out of the mean of its group at a given pixel. Only used by the Gaussian
+            method with ``subtract_no_offset_frames=True``. Defaults to 5.
 
 
 
@@ -406,21 +476,26 @@ def find_star(input_dataset,
             the ``FSMPRFL`` keyword).
         ValueError:
             If ``subtract_no_offset_frames=True`` and the number of ``SATSPOTS=1``
-            frames is not divisible by 3.
+            frames is not divisible by 3, if ``spot_fit_method`` is not recognised, if
+            a spot fitting box extends outside the image, or if no spot pair is detected.
 
     Notes:
-        • This function merges the science frames (for reference) and the DM-offset
-          satellite spot frames (for analysis) by taking a median image of each set.
-        • The star center is computed using the median images and the
-          ``star_center.star_center_from_satellite_spots`` routine.
-        • This routine can fail, if the guess position is off by more than a few pixels.
-          More than 2 pixels on any axis leads almost systematically to failure
-          A significantly wrong guess of the angle offset can also lead to failure.
+        • With the aperture method this routine can fail if the guess position is off by
+          more than a few pixels; more than 2 pixels on any axis leads almost
+          systematically to failure. The Gaussian fit starts at the brightest pixel in a box
+          of half-width ceil(``roiRadiusPix``) around each expected spot, so it tolerates
+          offsets up to about that size, but a brighter source in the box captures it.
+          A significantly wrong guess of the angle offset can lead to failure with either.
+        • With the Gaussian method, a pair in which a spot is not detected is left out with
+          a warning, and a ValueError is raised if no pair is left.
     """
 
     # Copy input dataset
 
     dataset = input_dataset.copy()
+
+    if spot_fit_method not in ("gaussian", "aperture"):
+        raise ValueError(f"spot_fit_method must be 'gaussian' or 'aperture', not {spot_fit_method!r}.")
 
     satellite_spot_parameters_defaults = star_center.satellite_spot_parameters_defaults
 
@@ -499,76 +574,73 @@ def find_star(input_dataset,
         # See if the satellite spot parameters are provided, if not used defaults
         if satellite_spot_parameters is not None:
             tuningParamDict = star_center.update_parameters(tuningParamDict, satellite_spot_parameters)
-        # Compute median images. When subtract_no_offset_frames is True, use the
-        # no-offset median as img_ref so star_center_from_satellite_spots handles
-        # the background subtraction internally; otherwise use the science median.
-        img_sat_spot = np.nanmedian(offset_dataset.all_data, axis=0)
-        if subtract_no_offset_frames:
-            img_ref = np.nanmedian(data.Dataset(no_offset_frames).all_data, axis=0)
-        else:
-            img_ref = np.zeros_like(img_sat_spot)
 
-        # if polarimetry
-        if 'POL0' in val  or 'POL45' in val: 
-            # Compute median images and find star on both slices
-            star_xy_list = []
-            for i in [0,1]: #for i in range(0, len(unique_vals))
-                img_ref_slice = img_ref[i]
-                img_sat_spot_slice = img_sat_spot[i]
-                # Default star_coordinate_guess to center of img_sat_spot if None
-                if star_coordinate_guess is None:
-                    star_coordinate_guess = (img_sat_spot_slice.shape[1] // 2, img_sat_spot_slice.shape[0] // 2)
+        is_polarimetry = 'POL0' in val or 'POL45' in val
+        beams = [0, 1] if is_polarimetry else [None]
+        star_xy_list, star_err_list, spot_history = [], [], []
+        for beam in beams:
+            frame_shape = offset_frames[0].data.shape[-2:]
+            guess = star_coordinate_guess
+            if guess is None:
+                guess = (frame_shape[1] // 2, frame_shape[0] // 2)
 
-                star_xy, list_spots_xy = star_center.star_center_from_satellite_spots(
-                    img_ref=img_ref_slice,
-                    img_sat_spot=img_sat_spot_slice,
-                    star_coordinate_guess=star_coordinate_guess,
+            if spot_fit_method == "gaussian":
+                if subtract_no_offset_frames:
+                    positive_image, positive_variance = _combine_spot_frames(offset_frames[:n_per_group], beam, spot_clip_sigma)
+                    negative_image, negative_variance = _combine_spot_frames(offset_frames[n_per_group:], beam, spot_clip_sigma)
+                    reference_image, reference_variance = _combine_spot_frames(no_offset_frames, beam, spot_clip_sigma)
+                    spot_image = (positive_image + negative_image) / 2 - reference_image
+                    spot_variance = (positive_variance + negative_variance) / 4 + reference_variance
+                else:
+                    # Without the group structure the +/- probe frames are pooled, and they
+                    # differ by more than the noise near bright speckles, so no clipping.
+                    spot_image, spot_variance = _combine_spot_frames(offset_frames, beam, np.inf)
+                star_xy, star_covariance, spots_xy, _ = star_center.star_center_from_spot_fits(
+                    spot_image, spot_variance, guess, thetaOffsetGuess, tuningParamDict['offset'])
+                # The mean of the two variances does not change when later steps rotate the image.
+                star_err = float(np.sqrt(np.trace(star_covariance) / 2))
+                spot_history.append("Satellite spots fitted at (x, y) = " + ", ".join(
+                    f"({x:.3f}, {y:.3f})" for x, y in spots_xy) + ".")
+            else:
+                img_sat_spot = np.nanmedian(offset_dataset.all_data, axis=0)
+                if subtract_no_offset_frames:
+                    img_ref = np.nanmedian(data.Dataset(no_offset_frames).all_data, axis=0)
+                else:
+                    img_ref = np.zeros_like(img_sat_spot)
+                if beam is not None:
+                    img_sat_spot, img_ref = img_sat_spot[beam], img_ref[beam]
+                star_xy, _ = star_center.star_center_from_satellite_spots(
+                    img_ref=img_ref,
+                    img_sat_spot=img_sat_spot,
+                    star_coordinate_guess=guess,
                     thetaOffsetGuess=thetaOffsetGuess,
                     satellite_spot_parameters=tuningParamDict,
                 )
-                star_xy_list.append(star_xy)
-                
-            #align second slice on first slice and drop satellite spot images if necessary
-            shift_value = np.flip(star_xy_list[0]-star_xy_list[1])
-            for frame in split_dataset:
-                if not drop_satspots_frames or frame.ext_hdr["SATSPOTS"] == 0:
-                    aligned_slice = shift(frame.data[1], shift_value)
-                    frame.data[1] = aligned_slice
-                    frame.ext_hdr['STARLOCX'] =star_xy_list[0][0]
-                    frame.ext_hdr['STARLOCY'] =star_xy_list[0][1]
-                    frame.ext_hdr['HISTORY'] = (
-                                    f"Satellite spots analyzed. Star location at x={star_xy_list[0][0]} "
-                                    f"and y={star_xy_list[0][1]}."
-                                )
+                star_err = -999.
+            star_xy_list.append(star_xy)
+            star_err_list.append(star_err)
 
-                    out_frames.append(frame)
-        else :
+        star_xy, star_err = star_xy_list[0], star_err_list[0]
+        history = f"Satellite spots analyzed ({spot_fit_method}). Star location at x={star_xy[0]} and y={star_xy[1]}"
+        if spot_fit_method == "gaussian":
+            history += f", uncertainty {star_err:.4f} pixels per axis"
+            if is_polarimetry:
+                history += (f". Second beam shifted onto the first with an uncertainty of "
+                            f"{np.hypot(star_err_list[0], star_err_list[1]):.4f} pixels per axis")
+        history += "."
+        for frame in split_dataset:
+            if not drop_satspots_frames or frame.ext_hdr["SATSPOTS"] == 0:
+                if is_polarimetry:
+                    # align second slice on first slice
+                    frame.data[1] = shift(frame.data[1], np.flip(star_xy_list[0] - star_xy_list[1]))
+                frame.ext_hdr['STARLOCX'] = star_xy[0]
+                frame.ext_hdr['STARLOCY'] = star_xy[1]
+                frame.ext_hdr['STARLERR'] = (star_err, '1-sigma error of STARLOCX/Y per axis [pix]')
+                frame.ext_hdr['HISTORY'] = history
+                for line in spot_history:
+                    frame.ext_hdr['HISTORY'] = line
 
-            # Default star_coordinate_guess to center of img_sat_spot if None
-            if star_coordinate_guess is None:
-                star_coordinate_guess = (img_sat_spot.shape[1] // 2, img_sat_spot.shape[0] // 2)
-
-            # Find star center
-            star_xy, list_spots_xy = star_center.star_center_from_satellite_spots(
-                img_ref=img_ref,
-                img_sat_spot=img_sat_spot,
-                star_coordinate_guess=star_coordinate_guess,
-                thetaOffsetGuess=thetaOffsetGuess,
-                satellite_spot_parameters=tuningParamDict,
-            )
-            if drop_satspots_frames:
-                processed_dataset = sci_dataset
-
-            for frame in split_dataset:
-                if not drop_satspots_frames or frame.ext_hdr["SATSPOTS"] == 0:
-                    frame.ext_hdr['STARLOCX'] =star_xy[0]
-                    frame.ext_hdr['STARLOCY'] =star_xy[1]
-                    frame.ext_hdr['HISTORY'] = (
-                                    f"Satellite spots analyzed. Star location at x={star_xy[0]} "
-                                    f"and y={star_xy[1]}."
-                                )
-
-                    out_frames.append(frame)
+                out_frames.append(frame)
 
     processed_dataset = data.Dataset(out_frames)
     return processed_dataset

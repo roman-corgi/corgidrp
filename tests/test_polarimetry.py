@@ -436,6 +436,7 @@ def test_align_frames():
 
     # Build three satspot frames per polarization type (no-offset, +offset, -offset).
     # SCTSRT is set in ascending order so find_star can recover the acquisition ordering.
+    # The spots are 100 photoelectrons, so that find_star detects them above the noise of the frames.
     sctsrt_no_offset = '2024-01-01T00:00:01'
     sctsrt_pos_offset = '2024-01-01T00:00:02'
     sctsrt_neg_offset = '2024-01-01T00:00:03'
@@ -452,7 +453,7 @@ def test_align_frames():
     image_WP1_nfov_sp = mocks.create_mock_l2b_polarimetric_image_with_satellite_spots(
         dpamname='POL0', observing_mode='NFOV',
         left_image_value=1, right_image_value=2,
-        star_center=injected_position_pol0, amplitude_multiplier=1000)
+        star_center=injected_position_pol0, amplitude_multiplier=1e6)
     image_WP1_nfov_sp.ext_hdr['SCTSRT'] = sctsrt_pos_offset
     wcs_header = generate_wcs(0, [image_WP1_nfov_sp.ext_hdr['NAXIS1']//2, image_WP1_nfov_sp.ext_hdr['NAXIS1']//2], platescale=0.0218).to_header()
     image_WP1_nfov_sp.ext_hdr.extend(wcs_header, update=True)
@@ -479,7 +480,7 @@ def test_align_frames():
     image_WP2_nfov_sp = mocks.create_mock_l2b_polarimetric_image_with_satellite_spots(
         dpamname='POL45', observing_mode='NFOV',
         left_image_value=1, right_image_value=2,
-        star_center=injected_position_pol45, amplitude_multiplier=1000)
+        star_center=injected_position_pol45, amplitude_multiplier=1e6)
     image_WP2_nfov_sp.ext_hdr['SCTSRT'] = sctsrt_pos_offset
     wcs_header = generate_wcs(0, [image_WP2_nfov_sp.ext_hdr['NAXIS1']//2, image_WP2_nfov_sp.ext_hdr['NAXIS1']//2], platescale=0.0218).to_header()
     image_WP2_nfov_sp.ext_hdr.extend(wcs_header, update=True)
