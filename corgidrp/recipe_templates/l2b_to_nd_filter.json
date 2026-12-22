@@ -9,12 +9,7 @@
         "name": "divide_by_exptime"
       },
       {
-        "name": "create_nd_filter_cal",
-        "keywords": {
-          "phot_kwargs": {
-            "encircled_radius": 4
-          }
-        }
+        "name": "create_nd_filter_cal"
       },
       {
         "name": "save"

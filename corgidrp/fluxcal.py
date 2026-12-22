@@ -303,6 +303,69 @@ def calculate_band_irradiance(filter_curve, calspec_flux, filter_wavelength):
     return irrad
 
 
+DEFAULT_APER_PHOT_KWARGS = {
+    'encircled_radius': 12,
+    'frac_enc_energy': 1.0,
+    'method': 'subpixel',
+    'subpixels': 5,
+    'background_sub': True,
+    'r_in': 100,
+    'r_out': 150,
+    'centering_method': 'xy',
+    'centroid_roi_radius': 5,
+}
+
+
+def get_aper_phot_kwargs(cfam_name, phot_kwargs=None):
+    """
+    Returns the standard aperture photometry settings for point-source photometry
+    (flux calibration stars, ND filter calibration, stellar fluxes), so that a flux
+    calibration factor is measured and applied the same way.
+
+    The defaults in DEFAULT_APER_PHOT_KWARGS are: a 12 pixel aperture in band 1, which
+    contains the PSF core and lies inside the NFOV field stop, and a background annulus at
+    100-150 pixels, outside the bright ring that the HLC DM settings put at ~25-55 pixels
+    (band 1) and inside the unvignetted part of the field (within ~180 pixels of the field
+    center for a star near the center). The aperture radius is scaled by lambda/D for the
+    other bands, using the band center wavelength; the annulus is not, because the
+    vignetting is fixed on the detector. Any keyword given in phot_kwargs overrides the
+    default and is used as given (not scaled).
+
+    Args:
+        cfam_name (str): CFAM filter name of the data, e.g. '1F', '1A', '4B'
+        phot_kwargs (dict, optional): keyword arguments for aper_phot that override the defaults
+
+    Returns:
+        dict: keyword arguments for aper_phot
+    """
+    from corgidrp.spec import read_cent_wave
+    kwargs = dict(DEFAULT_APER_PHOT_KWARGS)
+    band = str(cfam_name)[:1]
+    if band.isdigit():
+        kwargs['encircled_radius'] *= read_cent_wave(band)[0] / read_cent_wave('1')[0]
+    kwargs.update(phot_kwargs or {})
+    return kwargs
+
+
+def aper_phot_history(phot_kwargs):
+    """
+    Returns a HISTORY string describing the aperture photometry settings used.
+
+    Args:
+        phot_kwargs (dict): keyword arguments passed to aper_phot
+
+    Returns:
+        str: description of the photometry settings
+    """
+    msg = "Aperture photometry: encircled_radius={0:.2f} px, frac_enc_energy={1}".format(
+        phot_kwargs['encircled_radius'], phot_kwargs.get('frac_enc_energy', 1.0))
+    if phot_kwargs.get('background_sub', False):
+        msg += ", background annulus r_in={0:.2f} px, r_out={1:.2f} px".format(phot_kwargs['r_in'], phot_kwargs['r_out'])
+    else:
+        msg += ", no background subtraction"
+    return msg
+
+
 def aper_phot(image, encircled_radius, frac_enc_energy=1., method='subpixel', subpixels=5,
               background_sub=False, r_in=5, r_out=10, centering_method='xy', centroid_roi_radius=5,
               centering_initial_guess=None, return_xy=False):
@@ -454,7 +517,9 @@ def calibrate_fluxcal_aper(dataset_or_image, calspec_file = None, flux_or_irr = 
     Background subtraction can be done optionally using a user defined circular annulus.
     
     The photometry parameters are controlled via the `phot_kwargs` dictionary.
-    Defaults are provided below if these parameters are not defined.
+    Keywords that are not given take the standard values from get_aper_phot_kwargs
+    (12 px aperture in band 1, scaled by lambda/D, and a 100-150 px background annulus),
+    and the settings used are recorded in the HISTORY of the output.
 
     Accepted keywords:
         'encircled_radius' (float): The radius of the circular aperture used for photometry.
@@ -509,18 +574,7 @@ def calibrate_fluxcal_aper(dataset_or_image, calspec_file = None, flux_or_irr = 
         dataset = corgidrp.data.Dataset([image])
     if image.ext_hdr['BUNIT'] != "photoelectron/s":
         raise ValueError("input dataset must have unit photoelectron/s for the calibration, not {0}".format(image.ext_hdr['BUNIT']))
-    if phot_kwargs is None:
-        phot_kwargs = {
-            'encircled_radius': 5,
-            'frac_enc_energy': 1.0,
-            'method': 'subpixel',
-            'subpixels': 5,
-            'background_sub': False,
-            'r_in': 5,
-            'r_out': 10,
-            'centering_method': 'xy',
-            'centroid_roi_radius': 5
-        }
+    phot_kwargs = get_aper_phot_kwargs(image.ext_hdr["CFAMNAME"], phot_kwargs)
     
     filter_name = image.ext_hdr["CFAMNAME"]
     filter_file = get_filter_name(image)
@@ -572,6 +626,7 @@ def calibrate_fluxcal_aper(dataset_or_image, calspec_file = None, flux_or_irr = 
     # Append to or create a HISTORY entry in the header.
     history_entry = "Flux calibration factor was determined by aperture photometry using SED file {0}".format(calspec_filename)
     fluxcal_obj.ext_hdr.add_history(history_entry)
+    fluxcal_obj.ext_hdr.add_history(aper_phot_history(phot_kwargs))
 
     return fluxcal_obj
 
@@ -595,7 +650,9 @@ def calibrate_pol_fluxcal_aper(dataset_or_image,
     Background subtraction can be done optionally using a user defined circular annulus.
     
     The photometry parameters are controlled via the `phot_kwargs` dictionary.
-    Defaults are provided below if these parameters are not defined.
+    Keywords that are not given take the standard values from get_aper_phot_kwargs
+    (12 px aperture in band 1, scaled by lambda/D, and a 100-150 px background annulus),
+    and the settings used are recorded in the HISTORY of the output.
 
     Accepted keywords:
         'encircled_radius' (float): The radius of the circular aperture used for photometry.
@@ -684,17 +741,7 @@ def calibrate_pol_fluxcal_aper(dataset_or_image,
         centering_initial_guess_beam_2 = (image_center[0] + displacement_x, image_center[1] - displacement_y)
 
         #ensure xy centering method is used with estimated centers for aperture photometry
-        if phot_kwargs is None:
-            phot_kwargs = {
-                'encircled_radius': 5,
-                'frac_enc_energy': 1.0,
-                'method': 'subpixel',
-                'subpixels': 5,
-                'background_sub': False,
-                'r_in': 5,
-                'r_out': 10,
-                'centroid_roi_radius': 5,
-            }
+        phot_kwargs = get_aper_phot_kwargs(image.ext_hdr['CFAMNAME'], phot_kwargs)
         #update parameters to ensure centering is performed correctly
         phot_kwargs_beam_1 = phot_kwargs.copy()
         phot_kwargs_beam_2 = phot_kwargs.copy()
@@ -780,6 +827,7 @@ def calibrate_pol_fluxcal_aper(dataset_or_image,
     # Append to or create a HISTORY entry in the header.
     history_entry = "Flux calibration factor was determined by aperture photometry using SED file {0}".format(calspec_filename)
     fluxcal_obj.ext_hdr.add_history(history_entry)
+    fluxcal_obj.ext_hdr.add_history(aper_phot_history(phot_kwargs))
 
     return fluxcal_obj
 
@@ -834,17 +882,7 @@ def measure_aper_flux_pol(image,
     centering_initial_guess_beam_2 = (image_center[0] + displacement_x, image_center[1] - displacement_y)
 
     #ensure xy centering method is used with estimated centers for aperture photometry
-    if phot_kwargs is None:
-        phot_kwargs = {
-            'encircled_radius': 5,
-            'frac_enc_energy': 1.0,
-            'method': 'subpixel',
-            'subpixels': 5,
-            'background_sub': False,
-            'r_in': 5,
-            'r_out': 10,
-            'centroid_roi_radius': 5,
-        }
+    phot_kwargs = get_aper_phot_kwargs(image.ext_hdr['CFAMNAME'], phot_kwargs)
     #update parameters to ensure centering is performed correctly
     phot_kwargs_beam_1 = phot_kwargs.copy()
     phot_kwargs_beam_2 = phot_kwargs.copy()

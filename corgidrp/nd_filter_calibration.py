@@ -113,7 +113,8 @@ def compute_expected_band_irradiance(star_name, filter_name):
     return fluxcal.calculate_band_irradiance(transmission, calspec_flux, wave)
 
 
-def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files = None, flux_or_irr="irr", phot_kwargs=None):
+def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files = None, flux_or_irr="irr", phot_kwargs=None,
+                                   gaussian_kernel_size=3):
     """
     Compute the average flux calibration factor using dim stars (no ND filter).
 
@@ -123,6 +124,8 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
         calspec_files (str, optional): str of one calspec file path or list of calspec filepaths
         flux_or_irr (str): Whether flux ('flux') or in-band irradiance ('irr') should be used.
         phot_kwargs (dict, optional): Dictionary of keyword arguments to pass to calibrate_fluxcal_aper.
+        gaussian_kernel_size (int): Size of gaussian kernel used to find the star before aperture photometry,
+            as for the bright stars, so that cosmic rays in single frames are not mistaken for the star.
 
     Returns:
         float: The average calibration factor.
@@ -147,7 +150,9 @@ def compute_avg_calibration_factor(dim_stars_dataset, phot_method, calspec_files
                     file = calspec_files
                 else:
                     file = calspec_files[i]
-            cal_values.append(fluxcal.calibrate_fluxcal_aper(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = phot_kwargs).fluxcal_fac)
+            entry_kwargs = dict(phot_kwargs)
+            entry_kwargs.setdefault('centering_initial_guess', centroid_with_roi(entry.data, gaussian_kernel_size=gaussian_kernel_size))
+            cal_values.append(fluxcal.calibrate_fluxcal_aper(entry, calspec_file = file, flux_or_irr = flux_or_irr, phot_kwargs = entry_kwargs).fluxcal_fac)
     elif phot_method == "Gaussian":
         for i, entry in enumerate(dim_stars_dataset):
             if calspec_files is None:
@@ -219,6 +224,7 @@ def _compute_od_for_file(entry, target, phot_method, phot_kwargs, ref_fpam_name,
 
     # Photometry
     if phot_method == "Aperture":
+        phot_kwargs = fluxcal.get_aper_phot_kwargs(hdr['CFAMNAME'], phot_kwargs)
         phot_result = fluxcal.aper_phot(entry, centering_initial_guess=(x_center, y_center), **phot_kwargs)
     elif phot_method == "Gaussian":
         phot_result = fluxcal.phot_by_gauss2d_fit(entry, centering_initial_guess=(x_center, y_center), **phot_kwargs)
@@ -473,7 +479,8 @@ def create_nd_filter_cal(stars_dataset,
                                                     phot_method,
                                                     calspec_files = calspec_files,
                                                     flux_or_irr = flux_or_irr,
-                                                    phot_kwargs = phot_kwargs)
+                                                    phot_kwargs = phot_kwargs,
+                                                    gaussian_kernel_size = gaussian_kernel_size)
 
     # 3. Process bright star frames
     grouped_files = group_by_keyword(bright_stars_dataset, prihdr_keyword='TARGET', exthdr_keyword=None)
