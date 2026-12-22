@@ -151,7 +151,7 @@ def split_image_by_polarization_state(input_dataset,
         alignment_angle_WP2 (optional, float): the angle in degrees of how the two polarized images are aligned with respect to the horizontal
             for WP1, defaults to 45
         image_size (optional, int): length/width of the cropped polarized images, if none is provided, 
-            the size is automatically determined based on the coronagraph mask used
+            an odd size is automatically determined based on the coronagraph mask used
         padding (optional, int): number of pixels to leave as blank space between the outer radius of each PSF and the edge of the image,
             default is 5, is overriden if a custom image size is provided
     
@@ -190,7 +190,7 @@ def split_image_by_polarization_state(input_dataset,
     # auto determine image size based on FOV if none is provided
     if image_size == None:
         # number of pixels between the coronagraph focal plane's outer radius and the image edge
-        image_size = 2 * (radius_pix + padding)
+        image_size = 2 * (radius_pix + padding) + 1
     
     # the split center of each image: the arguments, else its acquisition position EACQ_COL/ROW, else the detector center
     centers = [(image_center_x if image_center_x is not None else _acq_position(image.ext_hdr, 'EACQ_COL'),

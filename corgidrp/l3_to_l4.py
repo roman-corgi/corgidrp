@@ -2007,7 +2007,7 @@ def combine_polarization_states(input_dataset,
                                 ct_calibration,
                                 svd_threshold=1e-5,
                                 use_wcs=True,
-                                rot_center='im_center',
+                                rot_center='starloc',
                                 measure_klip_thrupt=True,
                                 measure_1d_core_thrupt=True,
                                 cand_locs=None,
@@ -2030,6 +2030,7 @@ def combine_polarization_states(input_dataset,
         use_wcs (bool, optional): Uses WCS coordinates to rotate northup, defaults to true. If false, uses PA_APER header instead.
         rot_center (string, optional): Define the center to rotate the images with respect to. Options are 'im_center', 'starloc',
             or manual coordinate (x,y). 'im_center' uses the center of the image. 'starloc' refers to 'STARLOCX' and 'STARLOCY' in the header.
+            Defaults to 'starloc'. The rotation center is shifted to the geometric center of the image.
         ct_calibration (corgidrp.data.CoreThroughputCalibration, optional): For PSF Subtraction. core throughput calibration object. Required 
             if measuring KLIP throughput or 1D core throughput. Defaults to None.
         measure_klip_thrupt (bool, optional): For PSF Subtraction. Whether to measure KLIP throughput via injection-recovery. Separations 
@@ -2117,16 +2118,36 @@ def combine_polarization_states(input_dataset,
     psf_subtracted_intensity = psf_subtracted_dataset.frames[0]
     # Only science frames constrain the target's polarization.
     science_frames = [frame for frame in dataset if not frame.pri_hdr.get('PSFREF', False)]
+    # Recenter the science frames during derotation.
+    image_size_y, image_size_x = science_frames[0].data.shape[-2:]
+    new_center = ((image_size_x - 1) / 2, (image_size_y - 1) / 2)
     with warnings.catch_warnings():
         # suppress astropy warnings
         warnings.filterwarnings('ignore', category=VerifyWarning)
         warnings.filterwarnings('ignore', category=FITSFixedWarning)
-        derotated_dataset = northup(data.Dataset(science_frames), use_wcs=use_wcs, rot_center=rot_center)
+        derotated_dataset = northup(data.Dataset(science_frames), use_wcs=use_wcs,
+                                    rot_center=rot_center, new_center=new_center)
+
+    # Update position keywords for the translation applied during derotation.
+    for original_frame, derotated_frame in zip(science_frames, derotated_dataset):
+        has_starloc = 'STARLOCX' in original_frame.ext_hdr and 'STARLOCY' in original_frame.ext_hdr
+        if rot_center == 'starloc' and has_starloc:
+            center_x = original_frame.ext_hdr['STARLOCX']
+            center_y = original_frame.ext_hdr['STARLOCY']
+        elif rot_center in ('im_center', 'starloc'):
+            center_x, center_y = (image_size_x - 1) // 2, (image_size_y - 1) // 2
+        else:
+            center_x, center_y = rot_center
+
+        shift_x, shift_y = new_center[0] - center_x, new_center[1] - center_y
+        derotated_frame.ext_hdr['CRPIX1'] += shift_x
+        derotated_frame.ext_hdr['CRPIX2'] += shift_y
+        if has_starloc:
+            derotated_frame.ext_hdr['STARLOCX'] += shift_x
+            derotated_frame.ext_hdr['STARLOCY'] += shift_y
 
     # construct polarimetric measurement matrix and output intensity vector
     dataset_size = len(derotated_dataset)
-    image_size_y = psf_subtracted_intensity.data.shape[1]
-    image_size_x = psf_subtracted_intensity.data.shape[2]
     measurement_matrix = np.zeros(shape=(2 * dataset_size, 4))
     output_intensities = np.zeros(shape = (2 * dataset_size, image_size_y, image_size_x))
     # err propagation

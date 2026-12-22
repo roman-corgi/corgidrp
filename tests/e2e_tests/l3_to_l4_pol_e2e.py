@@ -339,7 +339,7 @@ def test_l3_to_l4_pol_e2e(e2edata_path, e2eoutput_path):
     radius_arcsec = 9.7 * ((passband_center * 1e-9) / diam) * 206265 #9.7 lambda/D in arcseconds
     radius_pix = int(round(radius_arcsec / 0.0218)) # pixel scale is 0.0218 arcsec/pix
     padding = 5
-    image_size = 2 * (radius_pix + padding)
+    image_size = 2 * (radius_pix + padding) + 1
     
     # polarizer_angles = [[0,45],[90,135]]  # in degrees
     polarizers = {"POL0":[0,90], "POL45":[45,135]}
