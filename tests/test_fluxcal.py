@@ -553,6 +553,32 @@ def test_compute_spec_flux_ratio_weighted():
     print_pass() if result else print_fail()
     assert result
 
+def test_get_aper_phot_kwargs():
+    """
+    Test the standard aperture photometry settings: band 1 defaults, lambda/D scaling
+    of the aperture (not the background annulus) for other bands, and that explicit
+    keywords override the defaults without scaling.
+    """
+    kwargs = fluxcal.get_aper_phot_kwargs('1F')
+    assert kwargs == fluxcal.DEFAULT_APER_PHOT_KWARGS
+    assert (kwargs['encircled_radius'], kwargs['r_in'], kwargs['r_out']) == (12, 100, 150)
+    assert fluxcal.get_aper_phot_kwargs('1A') == kwargs
+
+    scale = 825.5 / 573.8
+    kwargs_4 = fluxcal.get_aper_phot_kwargs('4B')
+    assert kwargs_4['encircled_radius'] == pytest.approx(fluxcal.DEFAULT_APER_PHOT_KWARGS['encircled_radius'] * scale)
+    for key in ('r_in', 'r_out'):
+        assert kwargs_4[key] == fluxcal.DEFAULT_APER_PHOT_KWARGS[key]
+    assert kwargs_4['background_sub']
+
+    kwargs_override = fluxcal.get_aper_phot_kwargs('4B', {'encircled_radius': 4, 'background_sub': False})
+    assert kwargs_override['encircled_radius'] == 4
+    assert not kwargs_override['background_sub']
+    assert kwargs_override['r_in'] == pytest.approx(kwargs_4['r_in'])
+
+    assert 'encircled_radius=12.00 px' in fluxcal.aper_phot_history(kwargs)
+    assert 'no background subtraction' in fluxcal.aper_phot_history(kwargs_override)
+
 def test_abs_fluxcal():
     """ 
     Generate a simulated image and test the flux calibration computation.
@@ -609,8 +635,11 @@ def test_abs_fluxcal():
     assert flux_err_gauss == pytest.approx(error_gauss, rel = 0.05)
     #test the generation of the flux cal factors cal file
     dataset = Dataset([flux_image])
-    fluxcal_factor = fluxcal.calibrate_fluxcal_aper(dataset, flux_or_irr = 'flux', phot_kwargs=None)
+    # the mock star is faint (200 e/s, unit noise per pixel), so use a small aperture;
+    # all other photometry settings come from the standard defaults
+    fluxcal_factor = fluxcal.calibrate_fluxcal_aper(dataset, flux_or_irr = 'flux', phot_kwargs={'encircled_radius': radius})
     assert fluxcal_factor.filter == '3C'
+    assert 'Aperture photometry: encircled_radius=' in ''.join(fluxcal_factor.ext_hdr['HISTORY'])
     # band_flux/200 was the input calibration factor cal_factor of the
     # simulated mock image "alpha_lyr_stis_012.fits"
     test_result = fluxcal_factor.fluxcal_fac == pytest.approx(cal_factor, rel=rel_tol_flux)
@@ -752,10 +781,11 @@ def test_abs_fluxcal():
     input_dataset = Dataset([flux_image, flux_image])
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=UserWarning) # catch "there is no COL_COR keyword" from l4_to_tda
-        output_dataset = l4_to_tda.determine_flux(input_dataset, fluxcal_factor,  photo = "aperture", phot_kwargs = None)
+        output_dataset = l4_to_tda.determine_flux(input_dataset, fluxcal_factor,  photo = "aperture", phot_kwargs = {'encircled_radius': radius})
     assert output_dataset[0].ext_hdr["FLUX"] == pytest.approx(band_flux)
     assert output_dataset[0].ext_hdr["FLUXERR"] == pytest.approx(flux_err_ap, rel = 0.1)
-    assert output_dataset[0].ext_hdr["LOCBACK"] == 0
+    assert output_dataset[0].ext_hdr["LOCBACK"] == pytest.approx(0, abs = 0.03)
+    assert 'Aperture photometry: encircled_radius=' in ''.join(output_dataset[0].ext_hdr['HISTORY'])
     mag_err_ap = 2.5/np.log(10) * flux_err_ap/band_flux
     
     assert output_dataset[0].ext_hdr["MAGERR"] == pytest.approx(mag_err_ap, rel = 0.1)
@@ -1125,6 +1155,7 @@ if __name__ == '__main__':
     test_calspec_download()
     test_app_mag()
     test_fluxcal_file()
+    test_get_aper_phot_kwargs()
     test_abs_fluxcal()
     test_pol_abs_fluxcal()
     test_convert_spec_to_flux_basic()

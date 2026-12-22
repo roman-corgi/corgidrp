@@ -8,7 +8,6 @@ import corgidrp.data as data
 import corgidrp.fluxcal as fluxcal
 import corgidrp.walker as walker
 from corgidrp import caldb, check
-from photutils.aperture import CircularAperture, aperture_photometry
 from corgidrp.combine import combine_subexposures
 
 # this file's folder
@@ -75,14 +74,14 @@ def test_l1_to_fluxcal_pol_e2e(e2edata_path, e2eoutput_path):
     separation_diameter_arcsec = 7.5
     center = 512
 
-    # split based on wollaston prism and median combine the L2b data
-    #pol_datasets, _ = dataset.split_dataset(exthdr_keywords=['DPAMNAME'])
-    #pol_frames = []
-    #for ds in pol_datasets:
-    #    pol_frames.append(combine_subexposures(ds, collapse = "median", num_frames_scaling=False)[0])
+    # split based on wollaston prism and median combine the L2b data, as calibrate_pol_fluxcal_aper does
+    pol_datasets, _ = dataset.split_dataset(exthdr_keywords=['DPAMNAME'])
+    pol_frames = []
+    for ds in pol_datasets:
+        pol_frames.append(combine_subexposures(ds, collapse = "median", num_frames_scaling=False)[0])
     # get the counts from each median-combined l2b image
     counts_arr = []
-    for frame in dataset:
+    for frame in pol_frames:
         # figure out where the wollaston beams are
         dpamname = frame.ext_hdr['DPAMNAME']
         alignment_angle = 0 if dpamname == 'POL0' else (np.pi / 4)
@@ -91,12 +90,12 @@ def test_l1_to_fluxcal_pol_e2e(e2edata_path, e2eoutput_path):
         o_x, o_y = center - dx, center + dy
         e_x, e_y = center + dx, center - dy
 
-        # obtain counts
+        # obtain counts the same way the flux calibration factor was made
         aper_pos = [(o_x, o_y), (e_x, e_y)]
-        apertures = CircularAperture(aper_pos, r=5)
-        phot = aperture_photometry(frame.data, apertures, method='subpixel')
+        phot_kwargs = fluxcal.get_aper_phot_kwargs(frame.ext_hdr['CFAMNAME'])
+        beam_counts = [fluxcal.aper_phot(frame, centering_initial_guess=pos, **phot_kwargs)[0] for pos in aper_pos]
         # combine counts from o and e beam, divide by exposure time
-        counts_arr.append((phot['aperture_sum'][0] + phot['aperture_sum'][1]) / frame.ext_hdr["EXPTIME"])
+        counts_arr.append(sum(beam_counts) / frame.ext_hdr["EXPTIME"])
     
     # take the mean normalized counts from all images, cross check with actual flux
     counts_med = np.nanmedian(counts_arr)

@@ -772,7 +772,9 @@ def determine_flux(input_dataset, fluxcal_factor,  photo = "aperture", phot_kwar
         input_dataset (corgidrp.data.Dataset): a dataset of Images with the source
         fluxcal_factor (corgidrp.data.FluxcalFactor): flux calibration file
         photo (String): do either aperture photometry ("aperture") or 2DGaussian fit of the point source ("2dgauss")
-        phot_kwargs (dict): parameters of the photometry method, for details see fluxcal.aper_phot and fluxcal.phot_by_gauss_2dfit
+        phot_kwargs (dict): parameters of the photometry method, for details see fluxcal.aper_phot and fluxcal.phot_by_gauss_2dfit.
+            For aperture photometry, keywords that are not given take the standard values from
+            fluxcal.get_aper_phot_kwargs, the same ones used to make the flux calibration factor.
 
     Returns:
         corgidrp.data.Dataset: a version of the input dataset with the data in flux units
@@ -789,19 +791,7 @@ def determine_flux(input_dataset, fluxcal_factor,  photo = "aperture", phot_kwar
     factor = fluxcal_factor.fluxcal_fac/color_cor_fac
     factor_error = fluxcal_factor.fluxcal_err/color_cor_fac
     if photo == "aperture":
-        if phot_kwargs == None:
-            #set default values
-            phot_kwargs = {
-              'encircled_radius': 5,
-              'frac_enc_energy': 1.0,
-              'method': 'subpixel',
-              'subpixels': 5,
-              'background_sub': False,
-              'r_in': 5,
-              'r_out': 10,
-              'centering_method': 'xy',
-              'centroid_roi_radius': 5
-            }
+        phot_kwargs = fluxcal.get_aper_phot_kwargs(flux_dataset[0].ext_hdr['CFAMNAME'], phot_kwargs)
         phot_values = [fluxcal.aper_phot(image, **phot_kwargs) for image in flux_dataset]
     elif photo == "2dgauss":
         if phot_kwargs == None:
@@ -835,6 +825,8 @@ def determine_flux(input_dataset, fluxcal_factor,  photo = "aperture", phot_kwar
     vega_mag_err = 2.5/np.log(10) * flux_err/flux
     
     history_msg = "star {0} flux calculated as {1} erg/(s * cm^2 * AA) corresponding to {2} vega magnitude".format(flux_dataset[0].pri_hdr["TARGET"],flux, vega_mag)
+    if photo == "aperture":
+        history_msg += ". " + fluxcal.aper_phot_history(phot_kwargs)
 
     # update the output dataset with this converted data and update the history
     flux_dataset.update_after_processing_step(history_msg, header_entries = {"FLUXFAC": fluxcal_factor.fluxcal_fac, "LOCBACK": back, "FLUX": flux, "FLUXERR": flux_err, "APP_MAG": vega_mag, "MAGERR": vega_mag_err})

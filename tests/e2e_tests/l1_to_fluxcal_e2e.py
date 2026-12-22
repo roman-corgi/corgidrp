@@ -182,9 +182,10 @@ def test_l1_to_fluxcal(e2edata_path, e2eoutput_path):
     flux_ref = fluxcal.read_cal_spec(calspec_filepath, wave)
     flux = fluxcal.calculate_band_flux(filter_trans, flux_ref, wave)
     
-    #calculate the photoelectron counts around the center image and divide by exposure time
-    center = 512
-    counts = np.nansum(image_data[center-5:center+5, center-5:center+5])/image.ext_hdr["EXPTIME"]
+    #measure the photoelectron counts per second the same way the flux calibration factor was made
+    count_image = image.copy()
+    count_image.data = image_data/image.ext_hdr["EXPTIME"]
+    counts = fluxcal.aper_phot(count_image, **fluxcal.get_aper_phot_kwargs(image.ext_hdr["CFAMNAME"]))[0]
     flux_count = flux_fac.fluxcal_fac * counts
     assert flux == pytest.approx(flux_count, abs = 1.5 * flux_fac.fluxcal_err * counts)
     
