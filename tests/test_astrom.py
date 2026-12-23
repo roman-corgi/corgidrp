@@ -565,6 +565,44 @@ def test_boresight_history_reports_groups(monkeypatch):
     assert "from 6 frames (grouped by header keywords) combined into 2 groups of 3, 3 frames" in history
 
 
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_from_the_center_dither_of_the_first_pointing(monkeypatch):
+    """Of two pointings dithered on the same FSM grid, the boresight is the FSM center group of the first pointing."""
+    corner, center = (-500., -500.), (0., 0.)
+    dataset = _noisy_pointings([((0., 0.), corner), ((0., 0.), center), ((9., 0.), corner), ((9., 0.), center)])
+    groups = [data.Dataset([frame for frame in dataset if frame.data[0, 0] == pointing]) for pointing in range(4)]
+    assert astrom.reference_group(groups) == 1
+    for frame in dataset:  # compute_boresight is stubbed to zero, so each group reports its own RA/DEC
+        frame.pri_hdr["RA"], frame.pri_hdr["DEC"] = 80. + frame.data[0, 0] / 100, -69.5
+    _, astrom_cal = _measured_groups(monkeypatch, dataset)
+    np.testing.assert_allclose(astrom_cal.boresight, [80.01, -69.5])
+    # HISTORY cards wrap long lines and drop the space at the break, so compare without spaces
+    assert "boresightfromgroup2of4(FSMX,FSMY=50.0,50.0)" in "".join(astrom_cal.ext_hdr["HISTORY"]).replace(" ", "")
+
+
+@pytest.mark.filterwarnings("ignore:Keyword (RA_APER|DEC_APER) not identical across frames:RuntimeWarning")
+def test_boresight_reference_group_can_be_chosen(monkeypatch):
+    """reference_group_index overrides the choice, and an index outside the groups is an error."""
+    dataset = _noisy_pointings([((0., 0.), (-500., -500.)), ((0., 0.), (0., 0.))])
+    _, astrom_cal = _measured_groups(monkeypatch, dataset, reference_group_index=0)
+    # HISTORY cards wrap long lines and drop the space at the break, so compare without spaces
+    assert "boresightfromgroup1of2" in "".join(astrom_cal.ext_hdr["HISTORY"]).replace(" ", "")
+    with pytest.raises(ValueError, match="outside the 2 groups"):
+        _measured_groups(monkeypatch, dataset, reference_group_index=2)
+
+
+def test_reference_group_without_fsm_keywords_is_the_first():
+    """Frames without usable FSMX/FSMY give the first group, the behaviour before the FSM offset was used."""
+    groups = []
+    for value in range(3):
+        primary_header, extension_header, _, _, _ = mocks.create_default_L2b_headers()
+        del extension_header["FSMX"]
+        extension_header["FSMY"] = "N/A"  # a non-numeric value counts as missing
+        frame = data.Image(np.full((4, 4), float(value)), pri_hdr=primary_header, ext_hdr=extension_header)
+        groups.append(data.Dataset([frame]))
+    assert astrom.reference_group(groups) == 0
+
+
 CATALOG_EPOCH = Time(2015.5, format="jyear", scale="tcb")
 MJD_2026 = Time("2026-07-01T00:00:00", scale="utc").mjd
 
