@@ -22,7 +22,8 @@
         {
             "name": "get_pc_mean",
             "calibs" : {
-                "Dark" : "AUTOMATIC"
+                "Dark" : "AUTOMATIC",
+                "DetectorParams" : "AUTOMATIC"
             }
         },
         {

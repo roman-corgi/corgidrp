@@ -67,7 +67,7 @@ def photon_count(e_image, thresh):
     return pc_image
 
 
-def get_pc_mean(input_dataset, pc_master_dark=None, T_factor=None, pc_ecount_max=None, 
+def get_pc_mean(input_dataset, pc_master_dark=None, detector_params=None, T_factor=None, pc_ecount_max=None, 
                 niter=2, mask_filepath=None, safemode=True, inputmode='illuminated', bin_size=None, dataset_copy=True):
     """Take a stack of images, frames of the same exposure 
     time, k gain, read noise, and EM gain, and return the mean expected value per 
@@ -88,7 +88,7 @@ def get_pc_mean(input_dataset, pc_master_dark=None, T_factor=None, pc_ecount_max
     and corrected for thresholding and coincidence loss, returning the mean
     expected array in units of photoelectrons if dark-subtracted (detected electrons 
     if not dark-subtracted).  The threshold is determined by the input "T_factor", 
-    and the value stored in DetectorParams is used if this input is None. 
+    and the value stored in the DetectorParams calibration is used if this input is None. 
     
     This function can be used for photon-counting illuminated and dark datasets 
     (see Args below). 
@@ -105,9 +105,11 @@ def get_pc_mean(input_dataset, pc_master_dark=None, T_factor=None, pc_ecount_max
         pc_master_dark (corgidrp.data.Dark): Dark containing photon-counted master dark(s) to be used for dark subtraction.  There is a 3-D cube 
             of master darks, 1 2-D slice per subset of frames specified by the input bin_size (see below).
             If None, no dark subtraction is done.
-        T_factor (float): The number of read noise standard deviations at which to set the threshold for photon counting.  If None, the value is drawn from corgidrp.data.DetectorParams. 
+        detector_params (corgidrp.data.DetectorParams): a calibration file storing detector calibration values. It supplies T_factor and pc_ecount_max
+            when those are None. If None, the default DetectorParams values are used. Defaults to None.
+        T_factor (float): The number of read noise standard deviations at which to set the threshold for photon counting.  If None, the value is drawn from the detector_params input. 
             Defaults to None.
-        pc_ecount_max (float): Maximum allowed electrons/pixel/frame for photon counting.  If None, the value is drawn from corgidrp.data.DetectorParams. 
+        pc_ecount_max (float): Maximum allowed electrons/pixel/frame for photon counting.  If None, the value is drawn from the detector_params input. 
             Defaults to None.
         niter (int, optional): Number of Newton's method iterations (used for photometric 
             correction). Defaults to 2.
@@ -154,7 +156,7 @@ def get_pc_mean(input_dataset, pc_master_dark=None, T_factor=None, pc_ecount_max
     if len(unique_vals) > 1: 
         output_frames = []
         for dataset in split_dataset:
-            pc_mean_dataset = get_pc_mean(dataset, pc_master_dark=pc_master_dark, T_factor=T_factor, pc_ecount_max=pc_ecount_max, 
+            pc_mean_dataset = get_pc_mean(dataset, pc_master_dark=pc_master_dark, detector_params=detector_params, T_factor=T_factor, pc_ecount_max=pc_ecount_max, 
                                           niter=niter, mask_filepath=mask_filepath, safemode=safemode, inputmode=inputmode, 
                                           bin_size=bin_size, dataset_copy=dataset_copy)
             output_frames.extend(list(pc_mean_dataset.frames))
@@ -226,12 +228,12 @@ def get_pc_mean(input_dataset, pc_master_dark=None, T_factor=None, pc_ecount_max
         dqs = []
         # getting number of read noise standard deviations at which to set the
         # photon-counting threshold
-        if T_factor is None:
+        if detector_params is None and (T_factor is None or pc_ecount_max is None):
             detector_params = data.DetectorParams({})
+        if T_factor is None:
             T_factor = detector_params.params['TFACTOR']
         # getting maximum allowed electrons/pixel/frame for photon counting
         if pc_ecount_max is None:
-            detector_params = data.DetectorParams({})
             pc_ecount_max = detector_params.params['PCECNTMX']
         if mask_filepath is None:
             mask = np.zeros_like(dataset.frames[0].data)
