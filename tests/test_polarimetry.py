@@ -79,7 +79,7 @@ def test_image_splitting():
     ## create what the expected output data should look like
     radius_wfov = int(round((20.1 * ((0.8255 * 1e-6) / 2.363114) * 206265) / 0.0218))
     padding = 5
-    img_size_wfov = 2 * (radius_wfov + padding)
+    img_size_wfov = 2 * (radius_wfov + padding) + 1
     expected_output_autocrop_wfov = np.zeros(shape=(2, img_size_wfov, img_size_wfov))
     expected_err_autocrop_wfov = np.zeros(shape=(1, 2, img_size_wfov, img_size_wfov))
     expected_dq_autocrop_wfov = np.zeros(shape=(2, img_size_wfov, img_size_wfov))
@@ -131,7 +131,7 @@ def test_image_splitting():
     output_dataset_autocrop_nfov = l2b_to_l3.split_image_by_polarization_state(input_dataset_nfov)
     ## create what the expected output data should look like
     radius_nfov = int(round((9.7 * ((0.5738 * 1e-6) / 2.363114) * 206265) / 0.0218))
-    img_size_nfov = 2 * (radius_nfov + padding)
+    img_size_nfov = 2 * (radius_nfov + padding) + 1
     expected_output_autocrop_nfov = np.zeros(shape=(2, img_size_nfov, img_size_nfov))
     expected_err_autocrop_nfov = np.zeros(shape=(1, 2, img_size_nfov, img_size_nfov))
     expected_dq_autocrop_nfov = np.zeros(shape=(2, img_size_nfov, img_size_nfov))
@@ -1232,8 +1232,8 @@ def test_combine_polarization_states():
     input_pol_frames = []
     input_psfsub_frames = []
     prihdr, exthdr, errhdr, dqhdr = mocks.create_default_L3_headers()
-    # use mock gaussian as unpolarized target image
-    target_total_intensity = mocks.gaussian_array(array_shape=[50, 50], sigma=2, amp=100)
+    # Preserve the original subpixel PSF position in the odd-sized image.
+    target_total_intensity = mocks.gaussian_array(array_shape=[51, 51], sigma=2, amp=100, xoffset=-0.5, yoffset=-0.5)
     # add spot that gets rotated to test the output image is rotated northup
     spot = mocks.gaussian_array(array_shape=[10, 10], sigma=2, amp=50)
     target_total_intensity[30:40, 20:30] += spot
@@ -1323,11 +1323,15 @@ def test_combine_polarization_states():
     
     # check that the output dataset is the right size, and the output Stokes datacube and error is the right dimension
     assert len(output_dataset) == 1
-    assert stokes_datacube.shape == (4, 50, 50)
-    assert stokes_datacube_err.shape == (1, 4, 50, 50)
+    assert stokes_datacube.shape == (4, 51, 51)
+    assert stokes_datacube_err.shape == (1, 4, 51, 51)
     # check that output Stokes I is the PSF subtracted version
     assert np.allclose(psfsub_image, stokes_datacube[0], equal_nan=True)
     # check that Stokes Q, U, and V is correctly recovered
+    # Shift the expected Stokes images to the geometric center of the image.
+    new_center = (25, 25)
+    target_total_intensity = rotate(target_total_intensity, 0, [24, 24], new_center=new_center)
+    target_total_intensity[np.isnan(target_total_intensity)] = 0
     # replace NaNs on the outer edges of the stokes datacube with 0s so we can compare directly with the original image
     stokes_datacube[np.isnan(stokes_datacube)] = 0
     assert np.allclose(target_stokes_vector[1] * (target_total_intensity), stokes_datacube[1], atol=0.05)
