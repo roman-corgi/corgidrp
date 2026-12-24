@@ -2,6 +2,7 @@ import copy
 import datetime
 
 import numpy as np
+import pytest
 
 import corgidrp
 from corgidrp import star_center
@@ -372,6 +373,182 @@ def test_find_star_dataset_split():
     assert np.isclose(measured_y_visit_0, measured_y_visit_1 - delta_position, atol=0.1), \
         f"Expected y position for visit 1 to be {delta_position} pixels different from visit 0, got {measured_y_visit_0} and {measured_y_visit_1}"
 
+
+
+def _nfov_sequence(n_satspot_frames=15, seed=0):
+    """NFOV satellite spot sequence with the star at (102, 99), the same for a given seed."""
+    np.random.seed(seed)
+    return mocks.create_satellite_spot_observing_sequence(
+        n_sci_frames=2,
+        n_satspot_frames=n_satspot_frames,
+        image_shape=image_shape,
+        separation=satellite_spot_parameters_defaults['NFOV']['separation']['spotSepPix'],
+        star_center=(102, 99),
+        observing_mode='NFOV')
+
+
+def _star_location(dataset, **kwargs):
+    """Runs find_star and returns (STARLOCX, STARLOCY) and STARLERR of the first frame."""
+    header = find_star(dataset, star_coordinate_guess=(100, 100), **kwargs).frames[0].ext_hdr
+    return np.array([header['STARLOCX'], header['STARLOCY']]), header['STARLERR']
+
+
+def test_find_star_with_static_bad_pixels():
+    """
+    A pixel that is NaN in every satellite spot frame, as correct_bad_pixels leaves a static
+    bad pixel, must not stop find_star or move the star, with either spot fitting method.
+    A pixel with DQ set must be ignored by the Gaussian fit whatever value it holds, as after
+    replace_bad_pixels.
+    """
+    injected = np.array([102, 99])
+    far_pixel = (10, 10)
+    near_spot = (99, 102 + 16)
+    for method in ['gaussian', 'aperture']:
+        clean, _ = _star_location(_nfov_sequence(), spot_fit_method=method)
+        for bad_pixel in [far_pixel, near_spot]:
+            dataset = _nfov_sequence()
+            for frame in dataset:
+                frame.data[bad_pixel] = np.nan
+            star_xy, _ = _star_location(dataset, spot_fit_method=method)
+            assert np.allclose(star_xy, injected, atol=0.1), f"{method}, bad pixel {bad_pixel}: {star_xy}"
+            if bad_pixel == far_pixel:
+                assert np.allclose(star_xy, clean, atol=1e-9)
+
+    dataset = _nfov_sequence()
+    for frame in dataset:
+        frame.data[near_spot] = 1e6
+        frame.dq[near_spot] = 4
+    star_xy, _ = _star_location(dataset)
+    assert np.allclose(star_xy, injected, atol=0.1)
+
+
+def test_find_star_rejects_unflagged_cosmic_ray():
+    """
+    A cosmic ray next to a spot in one frame, not flagged in DQ, is clipped from the mean
+    of its group and leaves the star where it is. Without clipping it moves the star.
+    """
+    def with_cosmic_ray():
+        dataset = _nfov_sequence()
+        positive_offset_frame = [frame for frame in dataset if frame.ext_hdr['SATSPOTS'] == 1][6]
+        positive_offset_frame.data[100:102, 118:120] += 2000.
+        return dataset
+
+    clean, star_err = _star_location(_nfov_sequence())
+    clipped, _ = _star_location(with_cosmic_ray())
+    unclipped_clean, _ = _star_location(_nfov_sequence(), spot_clip_sigma=np.inf)
+    unclipped, _ = _star_location(with_cosmic_ray(), spot_clip_sigma=np.inf)
+
+    assert star_err > 0
+    assert np.all(np.abs(clipped - clean) < 1e-3)
+    assert np.all(np.abs(unclipped - unclipped_clean) > 1e-2)
+
+
+def test_find_star_invalid_spot_fit_method():
+    """An unknown spot_fit_method raises a ValueError, and the aperture method writes no uncertainty."""
+    with pytest.raises(ValueError):
+        _star_location(_nfov_sequence(n_satspot_frames=6), spot_fit_method='centroid')
+    _, star_err = _star_location(_nfov_sequence(n_satspot_frames=6), spot_fit_method='aperture')
+    assert star_err == -999.
+
+
+def test_star_center_from_spot_fits_missing_pair():
+    """
+    A pair with a spot missing is left out with a warning and the star comes from the other
+    pair; with no spot at all, a ValueError is raised instead of a position fitted to noise.
+    """
+    rng = np.random.default_rng(2)
+    yy, xx = np.mgrid[0:101, 0:101]
+    star = np.array([50.4, 49.7])
+    separation = 14.0
+    parameters = {"spotSepPix": separation, "roiRadiusPix": 4.5, "probeRotVecDeg": [0, 90]}
+    variance = np.ones(xx.shape)
+    noise = rng.normal(size=xx.shape)
+    spots = [star + separation * np.array([1, 0]), star - separation * np.array([1, 0]),
+             star + separation * np.array([0, 1])]
+    image = noise + sum(30 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 2) for x, y in spots)
+
+    with pytest.warns(UserWarning, match="pair at 90 deg left out"):
+        star_xy, _, spots_xy, _ = star_center.star_center_from_spot_fits(image, variance, (50, 50), 0, parameters)
+    assert len(spots_xy) == 2
+    assert np.allclose(star_xy, star, atol=0.1)
+
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="No satellite spot pair"):
+        star_center.star_center_from_spot_fits(noise, variance, (50, 50), 0, parameters)
+
+
+def test_combine_satellite_spot_group():
+    """
+    The clipped mean leaves out a frame far from the group median and frames flagged in DQ,
+    and its variance is the noise-model variance divided by the number of frames kept.
+    """
+    n_frames, exptime, em_gain, read_noise = 5, 10.0, 100.0, 120.0
+    images = np.full((n_frames, 8, 8), 50.0)
+    bad_pixels = np.zeros(images.shape, dtype=bool)
+    images[2, 3, 3] += 1e4
+    bad_pixels[0, 5, 5] = True
+    images[0, 5, 5] = -1e4
+    bad_pixels[:, 1, 1] = True
+
+    mean, variance = star_center.combine_satellite_spot_group(
+        images, bad_pixels, np.full(n_frames, exptime), np.full(n_frames, em_gain),
+        np.full(n_frames, read_noise))
+
+    frame_variance = star_center.frame_variance_model(50.0, exptime, em_gain, read_noise)
+    assert np.isclose(frame_variance, ((2 - 1 / em_gain) * 500 + (read_noise / em_gain) ** 2) / exptime ** 2)
+    assert np.isnan(mean[1, 1]) and np.isnan(variance[1, 1])
+    assert np.allclose(mean[np.isfinite(mean)], 50.0)
+    assert np.isclose(variance[3, 3], frame_variance / (n_frames - 1))
+    assert np.isclose(variance[5, 5], frame_variance / (n_frames - 1))
+    assert np.isclose(variance[0, 0], frame_variance / n_frames)
+
+
+def test_fit_satellite_spot_uncertainty():
+    """
+    The Gaussian fit recovers the spot position without bias, and its covariance matches the
+    scatter of the positions over noise realisations.
+    """
+    rng = np.random.default_rng(1)
+    yy, xx = np.mgrid[0:31, 0:31]
+    true_xy = np.array([15.3, 14.6])
+    model = 50 * np.exp(-((xx - true_xy[0]) ** 2 + (yy - true_xy[1]) ** 2) / (2 * 1.0 ** 2)) + 0.5
+    variance = model + 1.0
+
+    offsets, pulls = [], []
+    for _ in range(300):
+        image = model + rng.normal(size=model.shape) * np.sqrt(variance)
+        xy, covariance = star_center.fit_satellite_spot(image, variance, 14.0, 16.0, box_half_width=5)
+        offsets.append(xy - true_xy)
+        pulls.append((xy - true_xy) / np.sqrt(np.diag(covariance)))
+    offsets, pulls = np.array(offsets), np.array(pulls)
+
+    assert np.all(np.abs(offsets.mean(axis=0)) < 3 * offsets.std(axis=0) / np.sqrt(len(offsets)))
+    assert np.all(np.abs(pulls.std(axis=0) - 1) < 0.15)
+
+
+def test_star_center_from_spot_fits_weights():
+    """
+    The star is the inverse-covariance-weighted mean of the pair midpoints, so a pair with a
+    much larger variance hardly moves it even when its midpoint is off.
+    """
+    yy, xx = np.mgrid[0:101, 0:101]
+    star = np.array([50.4, 49.7])
+    separation = 14.0
+    spots = [star + separation * np.array([1, 0]), star - separation * np.array([1, 0]),
+             star + separation * np.array([0, 1]) + 0.5, star - separation * np.array([0, 1]) + 0.5]
+    image = sum(100 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 2) for x, y in spots)
+    variance = np.ones_like(image)
+    variance[yy > star[1] + separation / 2] = 1e2
+    variance[yy < star[1] - separation / 2] = 1e2
+
+    parameters = {"spotSepPix": separation, "roiRadiusPix": 4.5, "probeRotVecDeg": [0, 90]}
+    star_xy, star_covariance, spots_xy, spot_covariances = star_center.star_center_from_spot_fits(
+        image, variance, (50, 50), 0, parameters)
+
+    # An unweighted mean of the midpoints would be 0.25 pixels off.
+    assert np.allclose(spots_xy, spots, atol=1e-6)
+    assert np.allclose(star_xy, star, atol=0.01)
+    assert np.allclose(star_covariance, np.linalg.inv(sum(
+        np.linalg.inv((spot_covariances[i] + spot_covariances[i + 1]) / 4) for i in (0, 2))))
 
 
 def test_satspot_invalid_count():
