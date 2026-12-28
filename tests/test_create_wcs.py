@@ -6,7 +6,7 @@ import astropy.io.fits as fits
 import pytest
 from astropy.coordinates import SkyCoord
 from corgidrp import data, mocks, astrom
-from corgidrp.l2b_to_l3 import create_wcs
+from corgidrp.l2b_to_l3 import create_wcs, _cd_matrix, _cd_to_wcs
 
 LMC_TARGET = (80.553428801, -69.514096821)
 # 0-based pixels at which a WCS is compared with the truth: the center and four points 300 px away
@@ -14,53 +14,19 @@ TEST_PIXELS = np.array([[511., 511.], [211., 211.], [811., 211.], [211., 811.], 
 WCS_KEYWORDS = ['CTYPE1', 'CTYPE2', 'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2', 'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2']
 
 
-def cd_matrix(platescale, northangle):
-    """CD matrix [deg/pixel] in the convention of corgidrp.
-
-    Args:
-        platescale (float): Plate scale [mas/pixel]
-        northangle (float): North angle [deg]
-
-    Returns:
-        np.ndarray: 2x2 CD matrix [deg/pixel]
-    """
-    vert_ang = np.radians(northangle)
-    pc = np.array([[-np.cos(vert_ang), np.sin(vert_ang)], [np.sin(vert_ang), np.cos(vert_ang)]])
-    return pc * (platescale * 0.001) / 3600.
-
-
-def tan_wcs(cdmatrix, crpix, crval):
-    """TAN WCS with a 1-based reference pixel.
-
-    Args:
-        cdmatrix (np.ndarray): 2x2 CD matrix [deg/pixel]
-        crpix (array-like): 1-based reference pixel (x, y)
-        crval (array-like): RA and Dec of the reference pixel [deg]
-
-    Returns:
-        astropy.wcs.WCS: the WCS
-    """
-    w = wcs.WCS(naxis=2)
-    w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
-    w.wcs.cd = cdmatrix
-    w.wcs.crpix = crpix
-    w.wcs.crval = crval
-    return w
-
-
 def true_wcs(target, platescale, northangle, boresight_pix):
-    """WCS of a frame whose commanded pointing lands boresight_pix away from the detector center (1-based 512).
+    """WCS of a frame whose detector center (1-based 512) lies boresight_pix away from where the commanded pointing lands.
 
     Args:
         target (tuple): Commanded RA and Dec [deg]
         platescale (float): Plate scale [mas/pixel]
         northangle (float): North angle of the frame [deg]
-        boresight_pix (np.ndarray): Detector vector from the detector center to the commanded pointing [pixel]
+        boresight_pix (np.ndarray): Detector vector from the commanded pointing to the detector center [pixel]
 
     Returns:
         astropy.wcs.WCS: the true WCS of the frame
     """
-    return tan_wcs(cd_matrix(platescale, northangle), np.array([512., 512.]) - boresight_pix, target)
+    return _cd_to_wcs(_cd_matrix(platescale, northangle), np.array([512., 512.]) - boresight_pix, target)
 
 
 def max_separation_mas(header, reference_wcs):
@@ -141,7 +107,7 @@ def test_create_wcs():
         # at the roll of the calibration the detector center (1-based pixel 512) lies at the commanded pointing
         # moved by the stored on-sky offset, and CRVAL is the sky position of CRPIX
         center = SkyCoord(target_ra, target_dec, unit='deg').spherical_offsets_by(ra_offset * u.deg, dec_offset * u.deg)
-        expected_wcs = tan_wcs(matrix, [512., 512.], [center.ra.deg, center.dec.deg])
+        expected_wcs = _cd_to_wcs(matrix, [512., 512.], [center.ra.deg, center.dec.deg])
         assert max_separation_mas(updated_frame.ext_hdr, expected_wcs) < 0.1
 
 
@@ -165,11 +131,11 @@ def make_frames(targets, pa_apers):
 
 def test_create_wcs_boresight_offset_follows_roll_and_declination():
     """
-    The boresight offset is a misalignment fixed to the instrument. An AstrometricCalibration measured at one roll
-    and declination must give the right WCS for frames at another roll and at another declination.
+    By default the boresight offset is a misalignment fixed to the instrument. An AstrometricCalibration measured at one
+    roll and declination must give the right WCS for frames at another roll and at another declination.
     """
     platescale, northangle, pa_aper_cal = 21.8, 20., 0.
-    boresight_pix = np.array([15., -8.])  # where the commanded pointing lands, relative to the detector center
+    boresight_pix = np.array([15., -8.])  # from where the commanded pointing lands to the detector center
     # avg_offset as compute_boresight defines it: on-sky offset from the commanded pointing to the detector center
     cal_truth = true_wcs(LMC_TARGET, platescale, northangle, boresight_pix)
     ra_offset, dec_offset = SkyCoord(*LMC_TARGET, unit='deg').spherical_offsets_to(cal_truth.pixel_to_world(511., 511.))
@@ -236,9 +202,46 @@ def test_create_wcs_without_boresight_offset():
     assert 'without the boresight offset' in str(updated[0].ext_hdr['HISTORY'])
 
 
+def test_create_wcs_boresight_offset_fixed_on_sky():
+    """
+    With boresight_offset_frame="sky" the detector center lies the same distance east and north of the commanded pointing
+    at every roll and declination. It agrees with the default at the roll of the calibration only.
+    """
+    platescale, northangle = 21.8, 20.
+    ra_offset, dec_offset = 300. / 3.6e6, -200. / 3.6e6
+    cal_frames = make_frames([LMC_TARGET], [0.])
+    cal_vector = np.zeros(39)
+    cal_vector[:6] = [LMC_TARGET[0], LMC_TARGET[1], platescale, northangle, ra_offset, dec_offset]
+    astrom_cal = data.AstrometricCalibration(cal_vector, pri_hdr=cal_frames[0].pri_hdr, ext_hdr=cal_frames[0].ext_hdr,
+                                             input_dataset=cal_frames)
+
+    cases = [(LMC_TARGET, 0.), (LMC_TARGET, 30.), (LMC_TARGET, -95.), ((210.3, 31.7), 30.)]
+    science = make_frames([c[0] for c in cases], [c[1] for c in cases])
+    on_sky = create_wcs(science, astrom_cal, boresight_offset_frame="sky")
+    on_detector = create_wcs(science, astrom_cal)
+    for (target, roll), sky_frame, detector_frame in zip(cases, on_sky, on_detector):
+        center = SkyCoord(*target, unit='deg').spherical_offsets_by(ra_offset * u.deg, dec_offset * u.deg)
+        truth = _cd_to_wcs(_cd_matrix(platescale, northangle + roll), [512., 512.], [center.ra.deg, center.dec.deg])
+        assert max_separation_mas(sky_frame.ext_hdr, truth) < 0.1, (target, roll)
+        # turning an offset of length r by the roll moves it by 2 r sin(roll / 2)
+        expected_difference = 2 * np.hypot(300., 200.) * np.abs(np.sin(np.radians(roll) / 2))
+        assert max_separation_mas(detector_frame.ext_hdr, truth) == pytest.approx(expected_difference, abs=0.2), (target, roll)
+    assert 'fixed on the sky' in str(on_sky[0].ext_hdr['HISTORY'])
+
+    # an optics offset moves the reference pixel and the detector center together, so CRVAL stays
+    shifted = create_wcs(science, astrom_cal, offset=(3.3, 1.0))
+    for shifted_frame, detector_frame in zip(shifted, on_detector):
+        for key in ('CRVAL1', 'CRVAL2'):
+            assert shifted_frame.ext_hdr[key] == pytest.approx(detector_frame.ext_hdr[key], abs=1e-9)
+
+    with pytest.raises(ValueError, match="boresight_offset_frame"):
+        create_wcs(science, astrom_cal, boresight_offset_frame="detector")
+
+
 if __name__ == "__main__":
     test_create_wcs()
     test_create_wcs_boresight_offset_follows_roll_and_declination()
     test_create_wcs_recovers_injected_pointing_offset(0.)
     test_create_wcs_without_boresight_offset()
+    test_create_wcs_boresight_offset_fixed_on_sky()
     test_create_wcs_recovers_injected_pointing_offset(30.)
