@@ -1,11 +1,12 @@
 from astropy.io import fits
 import os
 
+import corgidrp
 import corgidrp.data as data
 import corgidrp.mocks as mocks
 from corgidrp.mocks import get_pol_image_centers
 from corgidrp.l1_to_l2a import detect_cosmic_rays, remove_sat_images
-from corgidrp.detector import find_plateaus, calc_sat_fwc
+from corgidrp.detector import find_plateaus, calc_sat_fwc, detect_cosmic_rays_temporal, detector_areas
 from corgidrp.data import Image, Dataset
 from corgidrp.spec import read_cent_wave
 
@@ -13,6 +14,7 @@ import numpy as np
 from astropy.time import Time
 from pathlib import Path
 from scipy.ndimage import median_filter
+import pytest
 from pytest import approx
 
 from collections import Counter
@@ -1192,6 +1194,235 @@ def test_cosm_thresh():
     assert not (np.array_equal(dataset_masked1[0].dq, check_mask))
     # all others caught
     assert (np.array_equal(dataset_masked1[0].dq[6:, :6], check_mask[6:, :6]))
+
+
+def _make_temporal_stack(count=20, width=3, level="L3", gain=100):
+    """Build repeated analog exposures with unit ERR and nonzero MAD at L1.
+
+    Args:
+        count (int): Number of frames.
+        width (int): Detector columns.
+        level (str): L1 or L3.
+        gain (float): EM gain.
+
+    Returns:
+        Dataset: Two-row exposures from one visit.
+    """
+    if level == "L1":
+        primary, science = mocks.create_default_L1_headers()
+        science["KGAINPAR"] = 10.
+    else:
+        primary, science, _, _ = mocks.create_default_L3_headers()
+    science.update(NAXIS1=width, NAXIS2=2, EMGAIN_C=gain, EMGAIN_A=gain, LSAMNAME="OPEN")
+    frame = Image(np.zeros((2, width)), primary, science, err=np.ones((2, width)))
+    stack = Dataset([frame.copy() for _ in range(count)])
+    if level == "L1":
+        stack.all_data[:] = (np.arange(count) % 3 - 1)[:, None, None]
+    return stack
+
+
+def test_temporal_thresholds(monkeypatch):
+    """Use the larger of scaled MAD and median positive combined ERR.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enable individual error layers.
+    """
+    monkeypatch.setattr(corgidrp, "track_individual_errors", True)
+    stack = _make_temporal_stack()
+    stack.add_error_term(np.zeros((2, 3)), "extra")
+    stack.all_err[:, 1] = 100  # Ignore individual ERR layers.
+    # MAD of 1 gives a threshold of 8.8956, with or without usable ERR.
+    stack.all_data[:, 0, :2] = np.array([-1] * 6 + [0] * 6 + [1] * 6 + [8, 9])[:, None]
+    stack.all_err[:, 0, 0, 1] = [0, -1, np.nan, np.inf] * 5
+    stack.all_data[-3:, 0, 2] = [-100, 12, 13]  # Strict upper threshold of 12.
+    stack.all_err[:, 0, 0, 2] = 2
+    stack.all_err[-1, 0, 0, 2] = 100
+    stack.all_data[-1, 1] = 100  # Zero MAD and no ERR floor.
+    stack.all_err[:, 0, 1] = [0, np.nan, np.inf]
+    original = stack.copy()
+
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    expected = np.zeros_like(stack.all_dq)
+    expected[-1, 0] = 128
+    np.testing.assert_array_equal(result.all_dq, expected)
+    np.testing.assert_array_equal(result.all_data, original.all_data)
+    np.testing.assert_array_equal(result.all_err, original.all_err)
+    np.testing.assert_array_equal(stack.all_dq, original.all_dq)
+    assert str(stack[-1].ext_hdr["HISTORY"]) == str(original[-1].ext_hdr["HISTORY"])
+    assert "temporal" in str(result[-1].ext_hdr["HISTORY"]).lower()
+
+
+def test_temporal_sample_support():
+    """Count finite, DQ-good SCI independently of ERR availability."""
+    stack = _make_temporal_stack()
+    stack.all_data[-1, 0] = 7
+    stack.all_data[:2, 0] = [[np.inf], [np.nan]]
+    stack.all_dq[2:4, 0] = 32
+    stack.all_dq[4, 0, 1] = 128
+    stack.all_dq[:, 0, 2] = 4  # 16, 15 and 0 usable samples respectively.
+    stack.all_err[:4, 0, 0] = 100  # Exclude ERR for rejected samples.
+    stack.all_err[4:17, 0, 0] = np.nan
+    expected = stack.all_dq.copy()
+    expected[-1, 0, 0] = 128
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    np.testing.assert_array_equal(result.all_dq, expected)
+
+
+def test_temporal_grouping():
+    """Separate visits and exposure settings without depending on roll telemetry."""
+    stack = _make_temporal_stack(46)
+    for i, frame in enumerate(stack):
+        frame.ext_hdr["EMGAIN_A"] += 0.001 * i
+    del stack[0].ext_hdr["NORTHANG"]
+    del stack[0].pri_hdr["PA_APER"]
+    stack[1].ext_hdr["NORTHANG"] = 0.02
+    for i in range(1, 40, 2):
+        stack[i].pri_hdr["VISITID"] = "other"
+        stack[i].data[:] = 100
+    stack[2].data[0, 1] = 7
+    stack[3].data[0, 2] = 107
+    # Each different setting leaves a singleton outside the two 20-frame groups.
+    stack.all_data[40:] = 200
+    stack[40].pri_hdr["PSFREF"] = 1
+    stack[41].ext_hdr["EXPTIME"] = 120.
+    stack[42].ext_hdr["EMGAIN_C"] = 200.
+    stack[43].ext_hdr["DPAMNAME"] = "POL0"
+    stack[44].ext_hdr["DETPIX0X"] = 1
+    stack[45].ext_hdr["DETPIX0Y"] = 1
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    expected = np.zeros_like(stack.all_dq)
+    expected[2, 0, 1] = expected[3, 0, 2] = 128
+    np.testing.assert_array_equal(result.all_dq, expected)
+
+
+def test_temporal_frame_support():
+    """Exclude setup and rejected frames before checking group size."""
+    stack = _make_temporal_stack(24)
+    for i, key in enumerate(("SATSPOTS", "IS_BAD", "ISACQ", "SPBAL", "ISHOWFSC")):
+        stack[i].ext_hdr[key] = True
+        stack[i].data[:] = 100
+    stack[-1].data[0, 0] = 7
+    skipped = detect_cosmic_rays_temporal(stack)
+    assert not skipped.all_dq.any()  # Only 19 eligible exposures.
+    result = detect_cosmic_rays_temporal(skipped, min_frames=19, cosm_tail=0)
+    assert np.argwhere(result.all_dq).tolist() == [[23, 0, 0]]
+
+
+def test_temporal_repeat():
+    """Recompute the median without previously flagged samples on a second pass."""
+    stack = _make_temporal_stack()
+    stack.all_data[10:, 0, 0] = 1
+    stack.all_data[-2:, 0, 0] = [6.5, 10]
+    # Excluding the first hit lowers the median from 0.5 to 0 at unit ERR.
+    first = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    second = detect_cosmic_rays_temporal(first, cosm_tail=0)
+    np.testing.assert_array_equal(first.all_dq[-2:, 0, 0], [0, 128])
+    np.testing.assert_array_equal(second.all_dq[-2:, 0, 0], [128, 128])
+
+
+def test_temporal_default_tail():
+    """Grow eight columns from new hits and optionally from earlier CR flags."""
+    stack = _make_temporal_stack(width=14)
+    stack[0].data[0, 1:3] = 200  # Overlapping tails.
+    stack[0].data[0, 4:7] = [-1, 0, np.nan]
+    stack[0].dq[0, 5] = 4
+    stack[0].dq[1, [0, 10]] = [132, 32]  # Only the first contains the CR bit.
+    stack[-1].data[0, -2] = 200
+    expected = stack.all_dq.copy()
+    expected[0, 0, 1:11] = 128
+    expected[0, 0, 5:7] = [4, 0]
+    expected[-1, 0, -2:] = 128  # No spill into row 1.
+    np.testing.assert_array_equal(detect_cosmic_rays_temporal(stack).all_dq, expected)
+    seeded = detect_cosmic_rays_temporal(stack, seed_existing_cr=True)
+    expected[0, 1, 1:9] = 128
+    np.testing.assert_array_equal(seeded.all_dq, expected)
+
+    # A budget smaller than one row should give the same hits and tails.
+    one_row = detect_cosmic_rays_temporal(stack, seed_existing_cr=True, max_band_samples=1)
+    np.testing.assert_array_equal(one_row.all_dq, seeded.all_dq)
+
+
+def test_temporal_l1_coronagraph():
+    """Protect the inner working angle unless explicitly disabled at L1."""
+    stack = _make_temporal_stack(level="L1", width=20)
+    for frame in stack:
+        frame.ext_hdr.update(LSAMNAME="NFOV", EACQ_ROW=1., EACQ_COL=1.)
+    stack[-1].data[1, [1, 19]] = 200
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    np.testing.assert_array_equal(result[-1].dq[1, [1, 19]], [0, 128])
+    unprotected = detect_cosmic_rays_temporal(stack, skip_coronagraph_iwa=False, cosm_tail=0)
+    np.testing.assert_array_equal(unprotected[-1].dq[1, [1, 19]], [128, 128])
+
+
+def test_temporal_l1_unity_gain():
+    """Ignore prescan ERR and suppress tails at unity gain."""
+    stack = _make_temporal_stack(level="L1", gain=1)
+    stack.all_err[:] = 100
+    stack.all_data[-2:, 0, 0] = [8, 9]
+    result = detect_cosmic_rays_temporal(stack)
+    assert np.argwhere(result.all_dq).tolist() == [[19, 0, 0]]
+
+
+def test_temporal_em_excess():
+    """Convert 15 input electrons to DN using measured, applied or commanded gain."""
+    stack = _make_temporal_stack(level="L1")
+    stack[-3].ext_hdr.update(EMGAIN_M=20., EMGAIN_A=50.)
+    stack[-2].ext_hdr.update(EMGAIN_M=0., EMGAIN_A=50.)
+    stack[-1].ext_hdr["EMGAIN_A"] = 0.
+    stack.all_data[-3:, 0] = [[30, 31, 20], [75, 76, 20], [150, 151, 20]]
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0)
+    np.testing.assert_array_equal(result.all_dq[-3:, 0], [[0, 128, 0]] * 3)
+
+    for frame in stack:
+        frame.ext_hdr["KGAINPAR"] = 0.
+    with pytest.raises(ValueError, match="KGAINPAR"):
+        detect_cosmic_rays_temporal(stack)
+    result = detect_cosmic_rays_temporal(stack, cosm_tail=0, min_excess_electrons=0)
+    assert (result.all_dq[-3:, 0] == 128).all()
+
+
+def test_temporal_excess_rate():
+    """Convert optional input electrons to the L3 count rate."""
+    stack = _make_temporal_stack()
+    for frame in stack:
+        frame.ext_hdr["EXPTIME"] = 2.
+    stack.all_data[-1, 0] = [7, 7.5, 8]
+    result = detect_cosmic_rays_temporal(stack, min_excess_electrons=15)
+    np.testing.assert_array_equal(result[-1].dq[0], [0, 0, 128])
+
+
+def test_temporal_full_frame(monkeypatch):
+    """Restrict L1 hits and eight-column tails to the image within a full frame.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Set a small detector geometry.
+    """
+    monkeypatch.setitem(detector_areas, "SCI", {
+        "frame_rows": 2, "frame_cols": 16, "image": {"rows": 1, "cols": 12, "r0c0": [1, 2]},
+    })
+    stack = _make_temporal_stack(level="L1", width=16)
+    stack.all_data[-1, :, [1, 2, 12, 14]] = 200
+    result = detect_cosmic_rays_temporal(stack)
+    expected = np.zeros_like(stack.all_dq)
+    expected[-1, 1, 2:11] = 128
+    expected[-1, 1, 12:14] = 128
+    np.testing.assert_array_equal(result.all_dq, expected)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("sigma", np.nan), ("min_excess_electrons", -1), ("cosm_tail", 1.5), ("min_valid", 21),
+    ("max_band_samples", 0),
+])
+def test_temporal_invalid_parameters(key, value):
+    """Reject invalid options even when the stack is short.
+
+    Args:
+        key (str): Option under test.
+        value (object): Invalid value.
+    """
+    with pytest.raises(ValueError, match=key):
+        detect_cosmic_rays_temporal(_make_temporal_stack(count=1), **{key: value})
+
 
 if __name__ == "__main__":
     test_median_filter_mode()

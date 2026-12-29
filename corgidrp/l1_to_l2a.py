@@ -1,11 +1,11 @@
 # A file that holds the functions that transmogrify l1 data to l2a data
-from corgidrp.detector import get_relgains, slice_section, detector_areas, flag_cosmics, calc_sat_fwc, imaging_slice, imaging_area_geom
+from corgidrp.detector import (get_relgains, slice_section, detector_areas, flag_cosmics, calc_sat_fwc,
+                              imaging_slice, imaging_area_geom, coronagraph_iwa_mask)
 import re
 import numpy as np
 from scipy.ndimage import median_filter, label
 import corgidrp.data as data
 import corgidrp.check as check
-from corgidrp.spec import read_cent_wave
 import warnings
 
 def prescan_biassub(input_dataset, noise_maps=None, return_full_frame=False, 
@@ -269,8 +269,6 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
     if type(median_filter_mode) != int:
         raise Exception('median_filter_mode must be an integer (0, 1, or 2).')
 
-    mirror_diam = 2.36 # telescope mirror effective diameter in meters
-
     if detector_regions is None:
         detector_regions = detector_areas
 
@@ -367,73 +365,14 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
 
         curr_frame = crmasked_dataset.frames[i]
         arrtype = curr_frame.ext_hdr['ARRTYPE']
-        eacq_row = curr_frame.ext_hdr['EACQ_ROW']
-        eacq_col = curr_frame.ext_hdr['EACQ_COL']
-        
-        # first determine coronagraph iwa to exclude from cosmic ray finding (if applicable)
-        # by default iwa_mask transmits everything, only in applicable conditions will the iwa be zeroed out
-        iwa_mask = np.ones_like(curr_frame.data)
-        # check the coronagraph configuration used to determine IWA
-        cor_mode = curr_frame.ext_hdr['LSAMNAME']
-        cfam = curr_frame.ext_hdr['CFAMNAME']
-        # ensures this computation only happens if the coronagraph is in and we explicitly want to skip masking
-        if cor_mode != 'OPEN' and skip_coronagraph_iwa and cfam != 'DARK':
-            # determine where the coronagraph center is
-            if eacq_row is not None and eacq_col is not None and eacq_row != 0 and eacq_col != 0:
-                # use EACQ_ROW and EACQ_COL as the coronagraph center if these headers are set properly
-                centerxy = [eacq_col, eacq_row]
-            else:
-                # defaults to (512, 512) if the headers are not initialized properly
-                centerxy = [512, 512]
-
-            # convert the iwa from lambda/d to pixel units
-            filter_band = curr_frame.ext_hdr['CFAMNAME']
-            # set default values for the iwa if this is not set
-            if coronagraph_iwa_radius is None:
-                if cor_mode == 'NFOV':
-                    coronagraph_iwa_radius = 3
-                elif cor_mode == 'WFOV':
-                    coronagraph_iwa_radius = 5.9
-                else:
-                    coronagraph_iwa_radius = 0
-            iwa_arcsec = coronagraph_iwa_radius * ((read_cent_wave(filter_band)[0] * 1e-9) / mirror_diam) * 206265
-            iwa_pix = int(round(iwa_arcsec / platescale)) # round to a discrete value
-            # next check the imaging mode to determine where the coronagraph beam(s) are centered
-            prism = curr_frame.ext_hdr['DPAMNAME']
-            frame_shape = curr_frame.data.shape
-            y, x = np.ogrid[:frame_shape[0], :frame_shape[1]]
-            if prism == 'IMAGING':
-                # one beam, iwa centered on the image center keyword
-                r = np.sqrt((y - centerxy[1])**2 + (x - centerxy[0])**2)
-                iwa_region = r < iwa_pix
-                # zero out the defined iwa region
-                iwa_mask[iwa_region] = 0
-            if prism == 'POL0' or prism == 'POL45':
-                # pol mode, two beams created by the wollaston prism
-                # instead of using the image center directly, need to find where the beams are relative to the image center
-                if prism == 'POL0':
-                    angle_rad = (pol_beams_alignment_angle_wp1 * np.pi) / 180
-                else:
-                    angle_rad = (pol_beams_alignment_angle_wp2 * np.pi) / 180
-                dx = int(round((pol_beams_sep_diam * np.cos(angle_rad)) / (2 * platescale)))
-                dy = int(round((pol_beams_sep_diam * np.sin(angle_rad)) / (2 * platescale)))
-                # get beam centers using computed displacement
-                centerxy_ord = [centerxy[0] - dx, centerxy[1] + dy]
-                centerxy_ext = [centerxy[0] + dx, centerxy[1] - dy]
-                # define iwa regions
-                r_ord = np.sqrt((y - centerxy_ord[1])**2 + (x - centerxy_ord[0])**2)
-                iwa_region_ord = r_ord < iwa_pix
-                r_ext = np.sqrt((y - centerxy_ext[1])**2 + (x - centerxy_ext[0])**2)
-                iwa_region_ext = r_ext < iwa_pix
-                # mask out the defined regions
-                iwa_mask[iwa_region_ord] = 0
-                iwa_mask[iwa_region_ext] = 0
-        if (not skip_coronagraph_iwa) and (coronagraph_iwa_radius is not None):
-            # raise warning if the coronagraph IWA is not excluded from flagging but the radius is set
+        flag_cr_input = crmasked_cube[i]
+        if skip_coronagraph_iwa:
+            protected = coronagraph_iwa_mask(
+                curr_frame.ext_hdr, curr_frame.data.shape, coronagraph_iwa_radius, platescale,
+                pol_beams_sep_diam, pol_beams_alignment_angle_wp1, pol_beams_alignment_angle_wp2)
+            flag_cr_input = flag_cr_input * ~protected
+        elif coronagraph_iwa_radius is not None:
             warnings.warn("The coronagraph IWA is defined but not excluded from cosmic ray flagging")
-            
-        # apply mask to the data used for cosmic ray flagging
-        flag_cr_input = crmasked_cube[i,:,:] * iwa_mask
 
         # establish cosmic ray threshold (which may be different from saturation threshold)
         cosm_sat_fwc = calc_sat_fwc(np.array([emgain]),np.array([fwcpp_dn_arr[0]]),np.array([fwcem_dn_arr[0]]),cosm_thresh)[0]

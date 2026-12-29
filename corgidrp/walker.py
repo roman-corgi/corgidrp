@@ -31,6 +31,7 @@ all_steps = {
     "prescan_biassub" : corgidrp.l1_to_l2a.prescan_biassub,
     "discard_setup_frames" : corgidrp.l1_to_l2a.discard_setup_frames,
     "detect_cosmic_rays" : corgidrp.l1_to_l2a.detect_cosmic_rays,
+    "detect_cosmic_rays_temporal" : corgidrp.detector.detect_cosmic_rays_temporal,
     "calibrate_nonlin": corgidrp.calibrate_nonlin.calibrate_nonlin,
     "correct_nonlinearity" : corgidrp.l1_to_l2a.correct_nonlinearity,
     "update_to_l2a" : corgidrp.l1_to_l2a.update_to_l2a,
@@ -877,6 +878,10 @@ def run_recipe(recipe, save_recipe_file=True, prev_recipes=None):
 
     Returns:
         list: list of filepaths to the saved files, or None if no files were saved
+
+    Raises:
+        ValueError: If temporal cosmic ray detection would receive only headers
+            or a partial stack of frames.
     """
     if isinstance(recipe, str):
         # need to load in
@@ -937,6 +942,15 @@ def run_recipe(recipe, save_recipe_file=True, prev_recipes=None):
             filelist_chunks = [filelist]
 
     try:
+        # Check before any chunk runs, even when the temporal step follows a save.
+        if (ram_heavy_bool or len(filelist_chunks) > 1) and any(
+            step["name"] == "detect_cosmic_rays_temporal" and not step.get("skip", False)
+            for step in recipe["steps"]
+        ):
+            raise ValueError(
+                "detect_cosmic_rays_temporal requires the full input stack in memory. "
+                "Disable ram_heavy and process_in_chunks or skip the temporal step."
+            )
         tot_steps = len(recipe["steps"])
         save_step = False
         output_filepaths = []

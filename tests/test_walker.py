@@ -1567,6 +1567,83 @@ def test_run_recipe_chain_ram_heavy_first():
     assert history[0]['inputs'] == filelist
 
 
+def _temporal_recipe(tmp_path, level):
+    """Prepare five native FITS exposures with a transient in the middle frame.
+
+    Args:
+        tmp_path (pathlib.Path): Directory for recipe inputs and outputs.
+        level (str): L1 after bias subtraction and spatial masking, or L3.
+
+    Returns:
+        dict: Walker recipe with the temporal step enabled.
+    """
+    headers = mocks.create_default_L1_headers() if level == "L1" else mocks.create_default_L3_headers()
+    primary, science = headers[:2]
+    science.update(EMGAIN_C=100., EMGAIN_A=100., LSAMNAME="OPEN")
+    inputs = []
+    for index in range(5):
+        pixels = np.full((8, 8), 10. + index)
+        image = data.Image(pixels, pri_hdr=primary.copy(), ext_hdr=science.copy(), err=np.ones_like(pixels))
+        if level == "L1":
+            image.ext_hdr.update(KGAINPAR=8.7, SAT_DN=11000.)
+            image.add_extension_hdu("BIAS", data=np.arange(8.) + 1200.)
+        if index == 2:
+            image.data[4, 4] = 300.
+            image.dq[1, 1] = 32 | 128  # Previously flagged saturated cosmic ray.
+        image.save(filedir=str(tmp_path), filename=f"frame_{index}.fits")
+        inputs.append(image.filepath)
+    (tmp_path / "output").mkdir()
+    return {
+        "name": "temporal_cr", "inputs": inputs, "outputdir": str(tmp_path / "output"),
+        "process_in_chunks": True, "drpconfig": {"chunk_size": 5},
+        "steps": [{"name": "detect_cosmic_rays_temporal",
+                   "keywords": {"min_frames": 5, "min_valid": 4, "cosm_tail": 2}}],
+    }
+
+
+@pytest.mark.parametrize("level", ["L1", "L3"])
+def test_temporal_cr_recipe(tmp_path, level):
+    """Check saved masks, L1 metadata and L3 interpolation.
+
+    Args:
+        tmp_path (pathlib.Path): Temporary recipe directory.
+        level (str): L1 or L3.
+    """
+    recipe = _temporal_recipe(tmp_path, level)
+    if level == "L3":
+        recipe["steps"].append({"name": "replace_bad_pixels"})
+    recipe["steps"].append({"name": "save"})
+    hit = data.Image(walker.run_recipe(recipe, save_recipe_file=False)[2])
+    assert hit.ext_hdr["DATALVL"] == level
+    assert json.loads(hit.ext_hdr["RECIPE"])["steps"] == recipe["steps"]
+    assert hit.dq[1, 1] == 32 | 128
+    np.testing.assert_array_equal(hit.dq[4, 3:8], [0, 128, 128, 128, 0])
+    if level == "L1":
+        assert hit.data[4, 4] == 300.
+        assert hit.ext_hdr["SAT_DN"] == 11000.
+        np.testing.assert_array_equal(hit.hdu_list["BIAS"].data, np.arange(8.) + 1200.)
+    else:
+        assert hit.data[4, 4] == 12.  # Interpolated from the DQ mask.
+
+
+@pytest.mark.parametrize("ram_heavy", [False, True])
+def test_temporal_cr_requires_full_stack_before_any_step(tmp_path, ram_heavy):
+    """Reject split stacks and header-only inputs unless the step is skipped.
+
+    Args:
+        tmp_path (pathlib.Path): Temporary recipe directory.
+        ram_heavy (bool): Use headers only if true, otherwise split the stack.
+    """
+    recipe = _temporal_recipe(tmp_path, "L3")
+    recipe.update(ram_heavy=ram_heavy, process_in_chunks=not ram_heavy, drpconfig={"chunk_size": 2})
+    recipe["steps"].insert(0, {"name": "save", "keywords": {"ram_heavy_save": ram_heavy}})
+    with pytest.raises(ValueError, match="detect_cosmic_rays_temporal requires the full input stack"):
+        walker.run_recipe(recipe, save_recipe_file=False)
+    assert not os.listdir(recipe["outputdir"])
+    recipe["steps"][1]["skip"] = True
+    assert len(walker.run_recipe(recipe, save_recipe_file=False)) == len(recipe["inputs"])
+
+
 if __name__ == "__main__":#
     test_l1_to_l2b_default_calibs()
     test_autoreducing()

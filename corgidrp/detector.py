@@ -1,5 +1,7 @@
 # Place to put detector-related utility functions
 
+from numbers import Integral, Real
+
 import numpy as np
 from scipy import interpolate
 from scipy.ndimage import gaussian_filter as gauss
@@ -14,6 +16,8 @@ from photutils.aperture import CircularAperture
 import warnings
 
 import corgidrp.data as data
+from corgidrp.spec import read_cent_wave
+
 
 def get_relgains(frame, em_gain, non_lin_correction):
     """
@@ -360,6 +364,48 @@ def imaging_slice(arrtype, frame, detector_regions=None):
     sl = frame[r0c0[0]:r0c0[0]+rows, r0c0[1]:r0c0[1]+cols]
     return sl
 
+
+def coronagraph_iwa_mask(header, shape, radius=None, platescale=0.0218, pol_beams_sep_diam=7.5,
+                         pol_beams_alignment_angle_wp1=0, pol_beams_alignment_angle_wp2=45):
+    """Identify pixels inside the coronagraph inner working angle for L1 CR searches.
+
+    Args:
+        header (astropy.io.fits.Header): Science extension header.
+        shape (tuple): Image dimensions ``(n_rows, n_cols)``.
+        radius (float): Radius in lambda/D. Defaults to 3 for NFOV and 5.9 for WFOV.
+        platescale (float): Detector scale in arcseconds per pixel.
+        pol_beams_sep_diam (float): Separation of the polarization beams in arcseconds.
+        pol_beams_alignment_angle_wp1 (float): POL0 beam angle in degrees.
+        pol_beams_alignment_angle_wp2 (float): POL45 beam angle in degrees.
+
+    Returns:
+        numpy.ndarray: Boolean mask of shape ``(n_rows, n_cols)`` with True
+        inside the protected region.
+    """
+    mode = header.get("LSAMNAME")
+    prism = header.get("DPAMNAME")
+    if radius is None:
+        radius = {"NFOV": 3, "WFOV": 5.9}.get(mode, 0)
+    if radius <= 0 or mode == "OPEN" or header.get("CFAMNAME") == "DARK" or prism not in ("IMAGING", "POL0", "POL45"):
+        return np.zeros(shape, dtype=bool)
+
+    wavelength = read_cent_wave(header["CFAMNAME"])[0] * 1e-9
+    radius_pixels = round(radius * (wavelength / 2.36) * 206265 / platescale)
+    cx, cy = header.get("EACQ_COL"), header.get("EACQ_ROW")
+    if not cx or not cy:
+        cx, cy = 512, 512
+    y, x = np.ogrid[:shape[0], :shape[1]]
+    if prism == "IMAGING":
+        return (x - cx)**2 + (y - cy)**2 < radius_pixels**2
+
+    angle = pol_beams_alignment_angle_wp1 if prism == "POL0" else pol_beams_alignment_angle_wp2
+    dx = round(pol_beams_sep_diam * np.cos(np.deg2rad(angle)) / (2 * platescale))
+    dy = round(pol_beams_sep_diam * np.sin(np.deg2rad(angle)) / (2 * platescale))
+    ordinary = (x - (cx - dx))**2 + (y - (cy + dy))**2 < radius_pixels**2
+    extraordinary = (x - (cx + dx))**2 + (y - (cy - dy))**2 < radius_pixels**2
+    return ordinary | extraordinary
+
+
 def flag_cosmics(cube, fwc, sat_thresh, plat_thresh, cosm_filter, cosm_box,
                    cosm_tail, mode='image', detector_regions=None, arrtype='SCI'):
     """Identify and remove saturated cosmic ray hits and tails.
@@ -490,6 +536,255 @@ def flag_cosmics(cube, fwc, sat_thresh, plat_thresh, cosm_filter, cosm_box,
 
 
     return mask
+
+
+def _temporal_groups(dataset):
+    """Group native exposures by visit and configuration, retaining input indices.
+
+    Each visit has one roll, so changes in measured orientation do not split it.
+
+    Args:
+        dataset (corgidrp.data.Dataset): Exposures on a common detector grid.
+
+    Returns:
+        tuple: Lists of comparable frame indices and a mapping of skipped indices to reasons.
+    """
+    # Group by the commanded gain and pointing. Applied gain and measured
+    # FSM positions fluctuate even in a single stable CAR exposure sequence.
+    science_keys = ["EXPTIME", "EMGAIN_C", "BUNIT", "ARRTYPE", "OPMODE", "FRMTYPE",
+                    "CFAMNAME", "FPAMNAME", "FSAMNAME", "LSAMNAME", "SPAMNAME",
+                    "DPAMNAME", "DETPIX0X", "DETPIX0Y", "EACQ_ROW", "EACQ_COL"]
+    exclusions = ("IS_BAD", "SATSPOTS", "ISACQ", "SPBAL", "ISHOWFSC", "ISPC", "FSMRSTR")
+    skipped = {}
+    for index, frame in enumerate(dataset):
+        primary, header = frame.pri_hdr, frame.ext_hdr
+        reason = next((key for key in exclusions if header.get(key)), None)
+        if reason or (header.get("NUM_FR") or 1) > 1:
+            skipped[index] = reason or "combined exposure"
+            continue
+        settings = (header.get("EXPTIME"), header.get("EMGAIN_C"))
+        if (not primary.get("VISITID") or header.get("SATSPOTS") is None
+                or any(not isinstance(v, Real) or not np.isfinite(v) or v <= 0 for v in settings)):
+            skipped[index] = "missing visit or exposure settings"
+
+    # KGAINPAR affects the conversion only in DN. BUNIT is itself a split
+    # key, so the first frame identifies the units of the whole group.
+    in_dn = np.array([frame.ext_hdr.get("BUNIT") == "DN" for frame in dataset])
+    groups = []
+    for dn in np.unique(in_dn):
+        keys = science_keys + ["KGAINPAR"] if dn else science_keys
+        partitions, _ = dataset.split_dataset(
+            prihdr_keywords=["VISITID", "TARGET", "PSFREF"], exthdr_keywords=keys,
+            return_indices=True, group_missing=True)
+        for indices in partitions:
+            if in_dn[indices[0]] == dn:
+                eligible = [i for i in indices.tolist() if i not in skipped]
+                if eligible:
+                    groups.append(eligible)
+    return groups, skipped
+
+
+def detect_cosmic_rays_temporal(input_dataset, sigma=6.0, min_frames=20, min_valid=16,
+                                cosm_tail=8, seed_existing_cr=False, skip_coronagraph_iwa=True,
+                                min_excess_electrons=None, max_band_samples=2**20):
+    """Flag positive temporal outliers and serial tails in native detector coordinates.
+
+    Run on bias-subtracted L1 exposures after spatial CR detection or on
+    individual calibrated frames before interpolation and registration.
+    Each pass recomputes the reference using the remaining unflagged samples.
+    Each pixel is compared with its within-group median. The scale is 1.4826
+    times the median absolute deviation, floored at the median positive
+    combined ERR for L2b and L3. Only finite, DQ-zero samples participate.
+    Pixels with no usable scale or too few samples cannot seed detections.
+
+    Args:
+        input_dataset (corgidrp.data.Dataset): Complete groups of 2-D exposures.
+            SCI and DQ have shape ``(n_frames, n_rows, n_cols)``. ERR has shape
+            ``(n_frames, n_layers, n_rows, n_cols)`` with combined uncertainty
+            in layer 0.
+        sigma (float): Strict upper threshold in noise scales. Defaults to 6.
+        min_frames (int): Minimum comparable exposures per group. Defaults to 20.
+        min_valid (int): Minimum usable exposures per pixel. Defaults to 16.
+        cosm_tail (int): Additional columns to the right of each hit for EM
+            gain above unity. Defaults to 8. Zero disables growth.
+        seed_existing_cr (bool): Also extend existing CR flags. Repeated passes
+            can extend previously masked tails again. Defaults to False.
+        skip_coronagraph_iwa (bool): Protect the L1 inner working angle. Defaults to True.
+        min_excess_electrons (float): Additional minimum excess above the median
+            in input electrons. Defaults to 15 at L1 and L2a with EM gain above
+            unity and zero otherwise. Set to zero for the sigma test alone.
+            Conversion to DN requires a positive KGAINPAR in the SCI header.
+        max_band_samples (int): Target number of pixel samples per band across
+            all frames in a group. Defaults to 2**20 (1,048,576). Lower values
+            reduce temporary memory use down to one full row per frame.
+
+    Returns:
+        corgidrp.data.Dataset: Copy with the same array shapes and frame order,
+        additional CR flags in DQ, and updated processing history.
+
+    Raises:
+        ValueError: For invalid options, non-image stacks or an unavailable
+            conversion from input electrons to SCI units.
+    """
+
+    # Check the detection thresholds, sample counts and tail length.
+    if not 0 < sigma < np.inf:
+        raise ValueError("sigma must be finite and positive")
+    if min_excess_electrons is not None and not 0 <= min_excess_electrons < np.inf:
+        raise ValueError("min_excess_electrons must be finite and nonnegative")
+    if not 3 <= min_valid <= min_frames:
+        raise ValueError("Require 3 <= min_valid <= min_frames")
+    if not isinstance(cosm_tail, Integral) or cosm_tail < 0:
+        raise ValueError("cosm_tail must be a nonnegative integer")
+    if not isinstance(max_band_samples, Integral) or max_band_samples < 1:
+        raise ValueError("max_band_samples must be a positive integer")
+
+    if np.ndim(input_dataset.all_data) != 3:
+        raise ValueError("Temporal masking requires a stack of 2-D exposures")
+
+    # Keep the original frame order and leave short or excluded groups unchanged.
+    groups, skipped = _temporal_groups(input_dataset)
+    dataset = input_dataset.copy()
+    cr_flag = data.get_flag_to_value_map()["pixel_affected_by_cosmic_ray"]
+    for indices in groups:
+        n_frames = len(indices)
+        if n_frames < min_frames:
+            for index in indices:
+                skipped[index] = f"only {n_frames} comparable exposures"
+            continue
+
+        # A group shares one commanded gain, but the measured or applied gain
+        # can vary from frame to frame. Use the best available value for each.
+        header = dataset[indices[0]].ext_hdr
+        level = header.get("DATALVL")
+        gains = np.full(n_frames, header["EMGAIN_C"], dtype=float)
+        for i, index in enumerate(indices):
+            frame_header = dataset[index].ext_hdr
+            for key in ("EMGAIN_M", "EMGAIN_A"):
+                value = frame_header.get(key)
+                if isinstance(value, Real) and np.isfinite(value) and value > 0:
+                    gains[i] = value
+                    break
+        em_active = (gains > 1) & (header.get("ARRTYPE") != "ENG_CONV")
+
+        # At low counts, MAD can reflect read noise alone. Require an extra
+        # 15 input electrons by default for early EM exposures.
+        if min_excess_electrons is None:
+            default_excess = 15.0 if level in ("L1", "L2a") else 0.0
+            min_excess = np.where(em_active, default_excess, 0.0)
+        else:
+            min_excess = np.full(n_frames, min_excess_electrons, dtype=float)
+
+        # Convert the per-frame floor (n_frames,) to the group's SCI units.
+        unit = header.get("BUNIT")
+        if min_excess.any():
+            if unit == "DN":
+                kgain = header.get("KGAINPAR")
+                if not isinstance(kgain, Real) or not np.isfinite(kgain) or kgain <= 0:
+                    raise ValueError("Temporal masking in DN requires positive KGAINPAR or min_excess_electrons=0")
+                min_excess = min_excess * gains / kgain
+            elif unit == "detected EM electron":
+                min_excess *= gains
+            elif unit == "photoelectron/s":
+                min_excess /= header["EXPTIME"]
+            elif unit not in ("detected electron", "photoelectron"):
+                raise ValueError(f"Cannot convert min_excess_electrons to BUNIT={unit!r}")
+
+        # Restrict both hits and tails to the science image. At L1, protect
+        # the same inner working angle as the spatial cosmic-ray detector.
+        height, width = dataset.all_data.shape[1:]
+        row0, col0 = 0, 0
+        region = detector_areas.get(header.get("ARRTYPE"))
+        if region and (height, width) == (region["frame_rows"], region["frame_cols"]):
+            height, width, (row0, col0) = unpack_geom(header["ARRTYPE"], "image")
+        columns = slice(col0, col0 + width)
+        protected = None
+        if level == "L1" and skip_coronagraph_iwa:
+            protected = coronagraph_iwa_mask(header, (height, width))
+
+        core_counts = np.zeros(n_frames, dtype=int)
+        tail_counts = np.zeros_like(core_counts)
+        tested = mad_only = 0
+        tail_length = min(int(cosm_tail), width - 1) if em_active.any() else 0
+
+        # One row across all frames contains n_frames * width samples.
+        # Round the sample budget (8 MiB per float64 array by default) down
+        # to whole rows, keeping at least one even if it exceeds the budget.
+        # This keeps each pixel's time series and each CR tail in one band.
+        band_height = max(1, max_band_samples // (n_frames * width))
+        for start in range(0, height, band_height):
+            stop = min(start + band_height, height)
+            rows = slice(row0 + start, row0 + stop)
+            science = np.asarray(dataset.all_data[indices, rows, columns], dtype=float)
+            dq = dataset.all_dq[indices, rows, columns]
+            good = (dq == 0) & np.isfinite(science)
+            if protected is not None:
+                good &= ~protected[start:stop]
+
+            # Reduce (n_frames, band_rows, width) over time at each detector
+            # pixel. Defects and crop padding can leave a pixel entirely empty.
+            samples = np.where(good, science, np.nan)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "All-NaN slice encountered", RuntimeWarning)
+                center = np.nanmedian(samples, axis=0)
+                noise = 1.4826 * np.nanmedian(np.abs(samples - center), axis=0)
+
+                # L1 and L2a ERR lack shot noise. At later levels, use the
+                # median positive combined ERR as a lower bound where available.
+                err_floor = np.zeros_like(center)
+                if level in ("L2b", "L3"):
+                    errors = np.asarray(dataset.all_err[indices, 0, rows, columns], dtype=float)
+                    usable = good & np.isfinite(errors) & (errors > 0)
+                    err_floor = np.nanmedian(np.where(usable, errors, np.nan), axis=0)
+                    noise = np.fmax(noise, err_floor)
+
+            # Select pixels with enough valid frames and a usable noise estimate.
+            supported = (good.sum(axis=0) >= min_valid) & np.isfinite(noise) & (noise > 0)
+
+            # Use the larger of the sigma threshold and the minimum excess.
+            threshold = np.maximum(sigma * noise, min_excess[:, None, None])
+
+            # Identify cosmic rays in each frame relative to the temporal median.
+            hits = good & supported & (science > center + threshold)
+
+            # Record diagnostics for FITS HISTORY before growing tails.
+            tested += np.count_nonzero(supported)
+            mad_only += np.count_nonzero(supported & ~(err_floor > 0))
+            core_counts += hits.sum(axis=(1, 2))
+
+            # Grow once toward increasing column from the original seeds.
+            # A one-sided window stops at the row edge and counts overlaps once.
+            if tail_length:
+                seeds = hits
+                if seed_existing_cr:
+                    prior = (dq & cr_flag) != 0
+                    if protected is not None:
+                        prior &= ~protected[start:stop]
+                    seeds = hits | prior
+                grown = ndimage.maximum_filter1d(
+                    seeds, tail_length + 1, axis=-1, origin=tail_length // 2, mode="constant")
+                tails = grown & good & ~hits & em_active[:, None, None]
+                tail_counts += tails.sum(axis=(1, 2))
+                hits |= tails
+            dq[hits] |= cr_flag
+            dataset.all_dq[indices, rows, columns] = dq
+
+        # Record group support and the number of new flags in each frame.
+        for i, index in enumerate(indices):
+            history = dataset[index].ext_hdr.add_history
+            history(f"Temporal CR mask applied to group of {n_frames} frames.")
+            history(f"Tested {tested} pixels ({mad_only} without an ERR floor).")
+            history(f"Min excess={min_excess[i]:.8g} {header.get('BUNIT', 'SCI units')}. "
+                    f"New hits={core_counts[i]}, tails={tail_counts[i]}.")
+
+    for index, reason in skipped.items():
+        dataset[index].ext_hdr.add_history(f"Skipped temporal cosmic rays: {reason}.")
+    dataset.update_after_processing_step(
+        f"Checked temporal cosmic rays at {sigma} sigma with cosm_tail={cosm_tail}, "
+        f"min_frames={min_frames}, min_valid={min_valid}, seed_existing_cr={seed_existing_cr}, "
+        f"skip_coronagraph_iwa={skip_coronagraph_iwa}, min_excess_electrons={min_excess_electrons}.")
+    return dataset
+
 
 def find_plateaus(streak_row, fwc, sat_thresh, plat_thresh, cosm_filter):
     """Find the beginning index of each cosmic plateau in a row.
