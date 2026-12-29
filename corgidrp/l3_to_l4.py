@@ -52,38 +52,11 @@ def _nanmedian_filter_vectorized(arr, kernelsize):
         return np.nanmedian(flat, axis=-1)
 
 
-def _temporal_median(values, donors, min_donors):
-    """Compute medians over time only at pixels with enough finite donors.
-
-    Args:
-        values (numpy.ndarray): SCI with shape ``(frames, ..., rows, cols)`` or
-            ERR with shape ``(frames, layers, ..., rows, cols)`` for one group.
-        donors (numpy.ndarray): Boolean mask of eligible samples at affected
-            pixels, shaped like SCI with a singleton layer axis for ERR.
-        min_donors (int): Minimum number of finite samples per pixel and layer.
-
-    Returns:
-        numpy.ndarray: Medians with the frame axis removed and NaN where
-        the group has insufficient support.
-    """
-    valid = donors & np.isfinite(values)
-    supported = valid.sum(axis=0) >= min_donors
-    median = np.full(supported.shape, np.nan, dtype=values.dtype)
-    if supported.any():
-        samples = np.where(valid[:, supported], values[:, supported], np.nan)
-        median[supported] = np.nanmedian(samples, axis=0)
-    return median
-
-
 def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_threshold=0.01,
                        fill_value=0, method="spatial", min_donors=5):
     """Interpolate over bad pixels and fill any remaining NaNs.
 
-    Temporal replacement uses finite, DQ-zero samples at the same detector
-    pixel within a visit and exposure configuration. Run it before distortion
-    correction or registration. Each ERR layer is interpolated separately.
-    Satellite-spot frames, other excluded exposures and pixels with too few
-    donors use the spatial median. Both methods use the original masked data.
+    Use a spatial median or a temporal median with spatial fallback.
 
     Args:
         input_dataset (corgidrp.data.Dataset): input L3 dataset with bad pixels
@@ -142,14 +115,23 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
             if not affected.any():
                 continue
             science = im_data[indices]
+            errors = im_err[indices]
             donors = affected & (dataset.all_dq[indices] == 0) & np.isfinite(science)
-            image_median = _temporal_median(science, donors, min_donors)
-            error_median = _temporal_median(im_err[indices], donors[:, None], min_donors)
+            error_donors = donors[:, None] & np.isfinite(errors)
 
-            # Keep the masked originals intact for spatial interpolation.
-            for i in indices:
-                np.copyto(im_replaced[i], image_median, where=im_dq_bool[i])
-                np.copyto(err_replaced[i], error_median, where=im_dq_bool[i])
+            # Take the median over frames independently for SCI and each ERR layer.
+            for values, valid, output in ((science, donors, im_replaced),
+                                          (errors, error_donors, err_replaced)):
+                supported = valid.sum(axis=0) >= min_donors
+                if not supported.any():
+                    continue
+                samples = np.where(valid[:, supported], values[:, supported], np.nan)
+                median = np.full(supported.shape, np.nan, dtype=values.dtype)
+                median[supported] = np.nanmedian(samples, axis=0)
+
+                # Keep the masked originals intact for spatial interpolation.
+                for i in indices:
+                    np.copyto(output[i], median, where=im_dq_bool[i])
 
         temporal_count = np.count_nonzero(im_dq_bool & np.isfinite(im_replaced))
         spatial_mask = im_dq_bool & (np.isnan(im_replaced) | np.isnan(err_replaced).any(axis=1))

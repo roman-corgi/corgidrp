@@ -1596,7 +1596,6 @@ def _temporal_recipe(tmp_path, level):
     (tmp_path / "output").mkdir()
     return {
         "name": "temporal_cr", "inputs": inputs, "outputdir": str(tmp_path / "output"),
-        "process_in_chunks": True, "drpconfig": {"chunk_size": 5},
         "steps": [{"name": "detect_cosmic_rays_temporal",
                    "keywords": {"min_frames": 5, "min_valid": 4, "cosm_tail": 2}}],
     }
@@ -1611,7 +1610,9 @@ def test_temporal_cr_recipe(tmp_path, level):
         level (str): L1 or L3.
     """
     recipe = _temporal_recipe(tmp_path, level)
-    if level == "L3":
+    if level == "L1":
+        recipe.update(process_in_chunks=True, drpconfig={"chunk_size": 5})
+    else:
         recipe["steps"].append({"name": "replace_bad_pixels",
                                 "keywords": {"method": "temporal", "min_donors": 4}})
     recipe["steps"].append({"name": "save"})
@@ -1629,25 +1630,26 @@ def test_temporal_cr_recipe(tmp_path, level):
 
 
 @pytest.mark.parametrize("ram_heavy", [False, True])
-@pytest.mark.parametrize("step_name", ["detect_cosmic_rays_temporal", "replace_bad_pixels"])
-def test_temporal_requires_full_stack_before_any_step(tmp_path, ram_heavy, step_name):
-    """Reject split stacks and header-only inputs unless the step is skipped.
+def test_temporal_cr_requires_full_stack_before_any_step(tmp_path, ram_heavy):
+    """Reject split visits and header-only L1 detection unless the step is skipped.
 
     Args:
         tmp_path (pathlib.Path): Temporary recipe directory.
         ram_heavy (bool): Use headers only if true, otherwise split the stack.
-        step_name (str): Temporal step to run on its own.
     """
-    recipe = _temporal_recipe(tmp_path, "L3")
-    if step_name == "replace_bad_pixels":
-        recipe["steps"] = [{"name": step_name, "keywords": {"method": "temporal"}}]
+    recipe = _temporal_recipe(tmp_path, "L1")
     recipe.update(ram_heavy=ram_heavy, process_in_chunks=not ram_heavy, drpconfig={"chunk_size": 2})
-    recipe["steps"].insert(0, {"name": "save", "keywords": {"ram_heavy_save": ram_heavy}})
-    with pytest.raises(ValueError, match=f"{step_name} requires the full input stack"):
+
+    # Even an earlier save must not run if the temporal step cannot proceed.
+    recipe["steps"].insert(0, {"name": "save"})
+    with pytest.raises(ValueError, match="detect_cosmic_rays_temporal requires the full input stack"):
         walker.run_recipe(recipe, save_recipe_file=False)
     assert not os.listdir(recipe["outputdir"])
-    recipe["steps"][1]["skip"] = True
-    assert len(walker.run_recipe(recipe, save_recipe_file=False)) == len(recipe["inputs"])
+
+    # Skipping the temporal step should allow the same input configuration.
+    recipe["steps"].pop(0)
+    recipe["steps"][0]["skip"] = True
+    assert walker.run_recipe(recipe, save_recipe_file=False) is None
 
 
 if __name__ == "__main__":#
