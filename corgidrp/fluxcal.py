@@ -2,6 +2,7 @@
 import glob
 import os
 import json
+import warnings
 import numpy as np
 from astropy.io import fits, ascii
 from astropy import wcs
@@ -9,10 +10,11 @@ from astropy.io import fits, ascii
 from astropy.coordinates import SkyCoord
 import corgidrp
 from corgidrp.combine import combine_subexposures
-from photutils.aperture import CircularAperture
+from photutils.aperture import CircularAnnulus, CircularAperture
 from photutils.background import LocalBackground
 from photutils.psf import fit_2dgaussian
 from scipy import integrate
+from scipy.spatial import QhullError
 from corgidrp.astrom import centroid_with_roi
 from urllib.request import Request, urlopen, urlretrieve
 
@@ -366,9 +368,94 @@ def aper_phot_history(phot_kwargs):
     return msg
 
 
+def _photometry_position(image, angle, pivot):
+    """Seed a TGTREF_PHOT centroid from the star or acquisition coordinates.
+
+    Args:
+        image (corgidrp.data.Image): Unocculted image.
+        angle (float): Rotation from detector to image coordinates in radians.
+        pivot (tuple): Image rotation center in pixels.
+
+    Returns:
+        tuple: Initial (x, y) position, or None to use the brightest pixel.
+    """
+    from corgidrp.spec import rotate_points
+
+    header = image.ext_hdr
+    height, width = image.data.shape
+    x, y = header.get('STARLOCX', 0), header.get('STARLOCY', 0)
+    if 0 < x < width and 0 < y < height:
+        return x, y
+    col, row = header.get('EACQ_COL', 0), header.get('EACQ_ROW', 0)
+    if not (0 < col < width and 0 < row < height):
+        return None
+    position = rotate_points((col, row), angle, pivot)
+    # Open-mask pointings can move after acquisition. Search locally only
+    # for these bright stars, since hot pixels can dominate ND images.
+    if not header.get('FPAMNAME', '').startswith('OPEN'):
+        return position
+    x, y = np.round(position).astype(int)
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError('The acquisition position is outside the image.')
+    left, bottom = max(0, x - 20), max(0, y - 20)
+    region = np.s_[bottom:y + 21, left:x + 21]
+    usable = (image.dq[region] == 0) & np.isfinite(image.data[region])
+    if not usable.any():
+        raise ValueError('No usable pixels near the acquisition position.')
+    local = np.where(usable, image.data[region], -np.inf)
+    row, col = np.unravel_index(np.argmax(local), local.shape)
+    return left + col, bottom + row
+
+
+def measure_unocculted_flux(image, aperture_kwargs, nd_cal=None, initial_xy=None):
+    """Measure a reference or host star and apply any ND correction at its centroid.
+
+    Args:
+        image (corgidrp.data.Image): Unocculted reference or count-rate image.
+        aperture_kwargs (dict): Matched stellar aperture settings.
+        nd_cal (corgidrp.data.NDFilterSweetSpotDataset, optional): ND calibration.
+        initial_xy (tuple, optional): Initial (x, y) in image pixels.
+
+    Returns:
+        float: Positive, background-subtracted stellar aperture flux.
+    """
+    from corgidrp.spec import rotate_points
+
+    header = image.ext_hdr
+    angle = 0.
+    if image.pri_hdr.get('VISTYPE') == 'CGIVST_CAL_TGTREF_PHOT':
+        # EACQ and the ND map are in detector coordinates. The unocculted
+        # L4 recipe rotates about the image center before combining.
+        pivot = (np.array(image.data.shape[::-1]) - 1) // 2
+        if header.get('DATALVL') == 'L4':
+            angle = np.deg2rad(header.get('NORTHANG', 0.))
+        if initial_xy is None:
+            initial_xy = _photometry_position(image, angle, pivot)
+
+    flux, _, pos = aper_phot(image, **aperture_kwargs, return_xy=True,
+                             centering_initial_guess=initial_xy, check_coverage=True)
+    if nd_cal is not None:
+        if isinstance(getattr(nd_cal, 'ext_hdr', None), (fits.Header, dict)):
+            if nd_cal.ext_hdr.get('ODFLAG', False):
+                warnings.warn('The ND calibration flags high optical density variation (ODFLAG).',
+                              UserWarning, stacklevel=2)
+        if angle:
+            pos = rotate_points(pos, -angle, pivot)
+        try:
+            density = nd_cal.interpolate_od(*pos, image=image)
+        except QhullError as error:
+            raise ValueError('ND interpolation requires at least three noncollinear calibration positions.') from error
+        if not np.isfinite(density):
+            raise ValueError('No finite ND optical density at the measured star position. Check map coverage.')
+        flux *= 10.**density
+    if not np.isfinite(flux) or flux <= 0:
+        raise ValueError('Unocculted stellar aperture flux must be finite and positive.')
+    return float(flux)
+
+
 def aper_phot(image, encircled_radius, frac_enc_energy=1., method='subpixel', subpixels=5,
               background_sub=False, r_in=5, r_out=10, centering_method='xy', centroid_roi_radius=5,
-              centering_initial_guess=None, return_xy=False):
+              centering_initial_guess=None, return_xy=False, check_coverage=False):
     """
     Returns the flux in photo-electrons of a point source, either by placing an aperture using a 
         centroiding method, or by using WCS information.
@@ -391,6 +478,7 @@ def aper_phot(image, encircled_radius, frac_enc_energy=1., method='subpixel', su
         centering_initial_guess (tuple): (Optional) (x,y) initial guess to perform centroiding.  
         return_xy (bool, optional): If True, also return the x and y coordinates of the aperture center.
             Default is False. 
+        check_coverage (bool, optional): Require a complete stellar aperture and usable sky annulus.
 
     Returns:
         tuple: (flux, flux_err) or (flux, flux_err, back) if background_sub is True or (flux, fluex_err, pos) if return_xy is True. 
@@ -400,7 +488,16 @@ def aper_phot(image, encircled_radius, frac_enc_energy=1., method='subpixel', su
         raise ValueError("frac_enc_energy {0} should be within 0 < fee <= 1".format(str(frac_enc_energy)))
     
     # Work on a copy so that background subtraction does not alter original data.
-    dat = image.data.copy()
+    mask = image.dq.astype(bool)
+    if check_coverage:
+        mask |= ~np.isfinite(image.data)
+        dat = np.where(mask, np.nan, image.data)
+        if centering_initial_guess is not None:
+            x, y = centering_initial_guess
+            if not (0 <= x < dat.shape[1] and 0 <= y < dat.shape[0]):
+                raise ValueError('The unocculted star position is outside the image bounds.')
+    else:
+        dat = image.data.copy()
     
     # Determine the center position using either WCS or centroid method.
     if centering_method == 'wcs':
@@ -410,24 +507,40 @@ def aper_phot(image, encircled_radius, frac_enc_energy=1., method='subpixel', su
         w = wcs.WCS(image.ext_hdr)
         pos = wcs.utils.skycoord_to_pixel(target_skycoord, w, origin=1)
     elif centering_method == 'xy':
-        x_center, y_center = centroid_with_roi(image.data, centroid_roi_radius, centering_initial_guess)
+        x_center, y_center = centroid_with_roi(dat, centroid_roi_radius, centering_initial_guess)
         pos = (x_center, y_center)
     else:
         raise ValueError("Invalid centering_method. Choose 'xy' or 'wcs'.")
     
+    aper = CircularAperture(pos, encircled_radius)
+    if check_coverage:
+        x, y = pos
+        height, width = dat.shape
+        margin = min(x + .5, y + .5, width - .5 - x, height - .5 - y)
+        if not np.all(np.isfinite(pos)) or margin < encircled_radius:
+            raise ValueError('The stellar aperture extends outside the image.')
+        if aper.to_mask(method=method, subpixels=subpixels).get_values(mask).any():
+            raise ValueError('The stellar aperture contains masked or nonfinite pixels.')
+        if background_sub:
+            if margin < r_out:
+                raise ValueError('The sky annulus extends outside the image. Use the full unocculted '
+                                 'frame or regenerate the calibration with suitable background settings.')
+            sky = CircularAnnulus(pos, r_in, r_out).to_mask(method='center')
+            if not sky.get_values(dat, mask=mask).size:
+                raise ValueError('No usable pixels in the stellar sky annulus.')
+
     # Optionally subtract the background.
     if background_sub:
         #This is essentially the median in a circular annulus 
         bkg = LocalBackground(r_in, r_out)
-        back = bkg(dat, pos[0], pos[1], mask=image.dq.astype(bool))
+        back = bkg(dat, pos[0], pos[1], mask=mask)
         dat -= back
 
     # Create the circular aperture and compute photometry.
-    aper = CircularAperture(pos, encircled_radius)
     aperture_sums, aperture_sums_errs = aper.do_photometry(
         dat,
         error=image.err[0],
-        mask=image.dq.astype(bool),
+        mask=mask,
         method=method,
         subpixels=subpixels
     )

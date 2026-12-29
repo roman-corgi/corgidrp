@@ -1,7 +1,9 @@
 import os
 import warnings
+from itertools import product
 from astropy.io import fits
 import numpy as np
+from photutils.psf import fit_2dgaussian
 from corgidrp.data import PyKLIPDataset, Image 
 from pyklip.parallelized import klip_dataset
 from pyklip.fakes import gaussfit2d, inject_planet
@@ -12,9 +14,11 @@ from corgidrp.fluxcal import phot_by_gauss2d_fit
 import corgidrp.check as check
 
 def get_closest_psf(ct_calibration,cenx,ceny,dx,dy):
-    """_summary_
-    NOTE: CT excam locations have (0,0) as the bottom left corner
-    of the bottom left pixel
+    """Return the nearest sampled two-dimensional optical PSF.
+
+    Legacy CT coordinates use the bottom-left corner of the first pixel as
+    their origin. UNOCCTOT products use zero-based pixel centers and their
+    own CTCENX/CTCENY model origin, independently of science registration.
 
     TODO: Calculate subpixel shifts if star or PSF model aren't
         perfectly in the center of a pixel
@@ -32,18 +36,26 @@ def get_closest_psf(ct_calibration,cenx,ceny,dx,dy):
         np.array: 2D PSF model closest to the desired location.
     """
 
-    # Shift so (0,0) is the center of the bottom left pixel
-    x_arr = ct_calibration.ct_excam[0] - 0.5
-    y_arr = ct_calibration.ct_excam[1] - 0.5
-
-    rel_x_arr = x_arr - cenx
-    rel_y_arr = y_arr - ceny
+    if ct_calibration.is_unocculted_normalized:
+        if ct_calibration.ext_hdr.get('CTCOORD') != 'PIXEL0':
+            raise ValueError('Normalized PSFs must specify CTCOORD=PIXEL0.')
+        # Simulated calibrations have their own mask center, independent of
+        # the science crop, registration, or detector placement.
+        rel_x_arr = ct_calibration.ct_excam[0] - ct_calibration.ext_hdr['CTCENX']
+        rel_y_arr = ct_calibration.ct_excam[1] - ct_calibration.ext_hdr['CTCENY']
+        radii = np.hypot(rel_x_arr, rel_y_arr)
+        if not radii.min() - .5 <= np.hypot(dx, dy) <= radii.max() + .5:
+            raise ValueError('Requested injection is outside the simulated PSF radial coverage.')
+    else:
+        # Preserve the historical corner-based coordinate convention.
+        rel_x_arr = ct_calibration.ct_excam[0] - 0.5 - cenx
+        rel_y_arr = ct_calibration.ct_excam[1] - 0.5 - ceny
 
     dists = np.sqrt((rel_x_arr-dx)**2 + (rel_y_arr-dy)**2)
 
     arg_closest = np.argmin(dists)
 
-    return ct_calibration.data[arg_closest] 
+    return ct_calibration.data[arg_closest]
 
 
 def inject_psf(frame_in, ct_calibration, amp, 
@@ -58,6 +70,7 @@ def inject_psf(frame_in, ct_calibration, amp,
         sep_pix (float): separation from star in pixels to inject 
         pa_deg (float): position angle to inject (counterclockise from north/up)
         relative_scaling (float or None): scaling factor relative to the model PSF. must be None if amp is specified.
+            For UNOCCTOT PSFs this is the unocculted-equivalent total flux in the frame's data units.
 
     Returns: 
         corgidrp.data.Image: a copy of the input Image but with a fake PSF injected.
@@ -70,8 +83,12 @@ def inject_psf(frame_in, ct_calibration, amp,
     frame = frame_in.copy()
 
     # Get closest psf model
-    pa_aper_deg = frame.pri_hdr['PA_APER']
-    rel_pa = pa_deg - pa_aper_deg
+    # PyKLIPDataset derotates by the calibrated NORTHANG, which can differ
+    # from PA_APER. Keep the original convention for legacy injections.
+    if ct_calibration.is_unocculted_normalized:
+        rel_pa = pa_deg - frame.ext_hdr['NORTHANG']
+    else:
+        rel_pa = pa_deg - frame.pri_hdr['PA_APER']
     dx,dy = seppa2dxdy(sep_pix,rel_pa)
 
     psf_model = get_closest_psf(ct_calibration,
@@ -220,7 +237,12 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
                      cand_locs = [], # list of tuples (sep_pix,pa_deg) of known off-axis source locations,
                      num_processes = None
                     ):
-    """Measures the throughput of the KLIP algorithm via injection-recovery of fake off-axis sources. 
+    """Measure throughput via injection-recovery of fake off-axis sources.
+
+    UNOCCTOT calibration PSFs yield total optical and algorithm throughput,
+    relative to the equally scaled stellar aperture (Gaussian for older files).
+    Each separation is reduced separately to keep bright inner PSF wings
+    out of the other rings. Legacy PSFs retain the algorithm-only measurement.
 
     Args:
         sci_dataset_in (corgidrp.data.Dataset): input dataset containing science observations
@@ -239,8 +261,9 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
             Overridden by in explicit PAs to the pas keyword.
         seps (np.array, optional): Separations (in pixels from the star center) at which to inject fake 
             PSFs. If not provided, a linear spacing of separations between the IWA & OWA will be chosen.
+            Restricting automatic choices to calibration coverage emits a warning.
         pas (np.array, optional): Position angles (in degrees counterclockwise from north/up) at which to inject fake 
-            PSFs at each separation. Defaults to [0.,90.,180.,270.].
+            PSFs at each separation. Defaults to five evenly spaced angles.
         cand_locs (list of tuples, optional): Locations of known off-axis sources, so we don't inject a fake 
             PSF too close to them. This is a list of tuples (sep_pix,pa_degrees) for each source. Defaults to [].
         num_processes (int): number of processes for parallelizing the PSF subtraction
@@ -258,12 +281,25 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
             [[KL_thpt_r1_KL4, FWHM_r1_KL4],[KL_thpt_r2_KL4, FWHM_r2_KL4]] ]
     """
     
+    total_throughput = ct_calibration.is_unocculted_normalized
+    if total_throughput:
+        if ct_calibration.ext_hdr.get('CTMODE', '').startswith('B3_'):
+            raise ValueError('Spectroscopy total-throughput recovery is not implemented.')
+        if ct_calibration.aperture_parameters(ct_calibration.ext_hdr) is None:
+            reference_flux = ct_calibration.unocculted_gaussian_flux
+        else:
+            reference_flux = ct_calibration.ext_hdr['UNOCAPFL']
+    else:
+        warnings.warn('Legacy core throughput calibration: measuring algorithm throughput only; '
+                      'its pupil normalization is incompatible with unocculted-star contrast.',
+                      UserWarning, stacklevel=2)
+
     if sci_dataset_in[0].ext_hdr['CFAMNAME'] == '1F':
         lam = 573.8e-9 #m
     elif sci_dataset_in[0].ext_hdr['CFAMNAME'] == '4F':
         lam =825.8e-9 #m
     else:
-        raise NotImplementedError("Only band 1 observations using CFAMNAME 1F are currently configured.")
+        raise NotImplementedError('Broadband throughput recovery supports CFAMNAME 1F and 4F.')
 
     d = 2.36 #m  
     pixscale_mas = sci_dataset_in[0].ext_hdr['PLTSCALE']
@@ -277,7 +313,7 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
             case 'SPC34_R5C':
                 owa_mas = 1447.4
                 iwa_mas = 425.9             
-            case 'SPC12_R1C':
+            case 'SPC12_R1C' | 'SPC12_R2C':
                 owa_mas = 1008.8
                 iwa_mas = 296.1  
             case 'HLC12_C2R':
@@ -288,21 +324,42 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
                 
         owa_pix = owa_mas / pixscale_mas          
         iwa_pix = iwa_mas / pixscale_mas               
+        if total_throughput:
+            default_iwa_pix, default_owa_pix = iwa_pix, owa_pix
+            calibrated_radii = np.hypot(
+                ct_calibration.ct_excam[0] - ct_calibration.ext_hdr['CTCENX'],
+                ct_calibration.ct_excam[1] - ct_calibration.ext_hdr['CTCENY'])
+            iwa_pix = max(iwa_pix, calibrated_radii.min())
+            owa_pix = min(owa_pix, calibrated_radii.max())
+            if iwa_pix >= owa_pix:
+                raise ValueError('The calibration does not cover the science working angles.')
+            if iwa_pix != default_iwa_pix or owa_pix != default_owa_pix:
+                warnings.warn(
+                    f'Automatic throughput sampling IWA/OWA changed from '
+                    f'({default_iwa_pix:.3f}, {default_owa_pix:.3f}) to '
+                    f'({iwa_pix:.3f}, {owa_pix:.3f}) pixels due to '
+                    'core-throughput calibration coverage.', UserWarning, stacklevel=2)
         seps = np.arange(iwa_pix,owa_pix,res_elem) # Some linear spacing between the IWA & OWA, around 5x the fwhm
 
     if pas is None:
         pas = np.linspace(0.,360.,n_pas+1)[:-1] # Some linear spacing between the IWA & OWA, around 5x the fwhm
 
-    thrupts = []
-    outfwhms = []
-    for k,klmode in enumerate(klip_params['numbasis']):
+    # Matching peak SNR near the mask can require much brighter sources
+    # than farther out. Inject one ring at a time, keeping the PA spiral.
+    batches = [(0, seps)]
+    if total_throughput:
+        batches = [(i, np.array([sep])) for i, sep in enumerate(seps)]
+    kl_modes = klip_params['numbasis']
+    results = np.full((1 + len(kl_modes), len(seps), 2), np.nan)
+    results[0] = np.asarray(seps)[:, None]
+    for (k, klmode), (start, batch_seps) in product(enumerate(kl_modes), batches):
         
         sci_dataset = sci_dataset_in.copy()
 
         pa_aper_degs = [frame.pri_hdr['PA_APER'] for frame in sci_dataset]
         
         # Measure noise at each separation in psf subtracted dataset (for this kl mode)
-        noise_vals = measure_noise(psfsub_dataset[0],seps,fwhm_pix,k,cand_locs)
+        noise_vals = measure_noise(psfsub_dataset[0],batch_seps,fwhm_pix,k,cand_locs)
         
         # Inject planets:
         seppas_skipped = []
@@ -311,18 +368,20 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
         this_klmode_psfmodels = []
         this_klmode_inject_peaks = []
         this_klmode_psfcenxy = []
+        this_klmode_scales = []
 
         for i,frame in enumerate(sci_dataset):
             this_klmode_seppas.append([])
             this_klmode_psfmodels.append([])
             this_klmode_inject_peaks.append([])
             this_klmode_psfcenxy.append([])
+            this_klmode_scales.append([])
 
             # Initialize PA offset to spiral the injections
-            pa_off = 0.
             pa_step = 360. / len(pas) / 3
+            pa_off = start * pa_step
             
-            for s,sep in enumerate(seps):
+            for s,sep in enumerate(batch_seps):
                 
                 noise = noise_vals[s]
                 inject_peak = noise * inject_snr
@@ -353,8 +412,27 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
                             seppas_skipped.append(inject_loc)
                             continue
                     
-                    frame, psf_model, psf_cenxy = inject_psf(frame, ct_calibration, 
-                                                    inject_peak, *inject_loc)
+                    if total_throughput:
+                        rel_pa = pa - frame.ext_hdr['NORTHANG']
+                        dx, dy = seppa2dxdy(sep, rel_pa)
+                        model = get_closest_psf(ct_calibration, frame.ext_hdr['STARLOCX'],
+                                                frame.ext_hdr['STARLOCY'], dx, dy)
+                        peak = np.max(model)
+                        if not np.isfinite(peak) or peak <= 0 or not np.isfinite(inject_peak) or inject_peak <= 0:
+                            raise ValueError('Injection flux and simulated PSF peak must be finite and positive.')
+                        # Set brightness in the first frame, then reuse it so
+                        # optical transmission can change across rolls.
+                        if i == 0:
+                            scale = inject_peak / peak
+                        else:
+                            injection_index = len(this_klmode_scales[i])
+                            scale = this_klmode_scales[0][injection_index]
+                        frame, psf_model, psf_cenxy = inject_psf(
+                            frame, ct_calibration, None, *inject_loc, relative_scaling=scale)
+                        this_klmode_scales[i].append(scale)
+                    else:
+                        frame, psf_model, psf_cenxy = inject_psf(frame, ct_calibration,
+                                                               inject_peak, *inject_loc)
 
                     # Save these for later
                     this_klmode_psfmodels[i].append(psf_model.copy())
@@ -365,6 +443,9 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
 
             sci_dataset[i].data[:] = frame.data[:]
                     
+        if not this_klmode_seppas[0]:
+            raise ValueError('All injection positions in the throughput measurement overlap candidates.')
+
         # Debugging things
         psfmodels_arr = np.array(this_klmode_psfmodels)
         seppas_arr = np.array(this_klmode_seppas)
@@ -376,20 +457,24 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
         # Init pyklip dataset
         pyklip_dataset = PyKLIPDataset(sci_dataset,psflib_dataset=ref_dataset_in)
         
-        # Run pyklip
+        # Reuse science settings, overriding run-specific options below.
+        # Recovery needs derotated output for sky-fixed injection positions.
+        recovery_params = {key: value for key, value in klip_params.items()
+                           if key not in ('outdir', 'outputdir', 'fileprefix', 'numbasis',
+                                          'calibrate_flux', 'psf_library', 'numthreads', 'skip_derot')}
+        prefix = f"FAKE_{klmode}KLMODES"
+        if len(batches) > 1:
+            prefix += f"_ring{start}"
         klip_dataset(pyklip_dataset, outputdir=klip_params['outdir'],
-                                annuli=klip_params['annuli'], subsections=klip_params['subsections'], 
-                                movement=klip_params['movement'], 
-                                numbasis=[klmode],
-                                calibrate_flux=False, mode=klip_params['mode'],
-                                psf_library=pyklip_dataset._psflib,
-                                fileprefix=f"FAKE_{klmode}KLMODES",
-                                numthreads=num_processes)
+                     **recovery_params, numbasis=[klmode], calibrate_flux=False,
+                     psf_library=pyklip_dataset._psflib,
+                     fileprefix=prefix, numthreads=num_processes,
+                     skip_derot=False)
         
         # Get photometry of each injected source
 
         # Load pyklip output
-        pyklip_fpath = os.path.join(klip_params['outdir'],f"FAKE_{klmode}KLMODES-KLmodes-all.fits")
+        pyklip_fpath = os.path.join(klip_params['outdir'],f"{prefix}-KLmodes-all.fits")
         pyklip_data = fits.getdata(pyklip_fpath)[0]
         pyklip_hdr = fits.getheader(pyklip_fpath)
 
@@ -518,61 +603,33 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
             # ax[2].set_title('Residuals')
             # plt.show()
 
-            # Using pyklip.fakes.gaussfit2d
-            preklip_peak, pre_fwhm, pre_xfit, pre_yfit = gaussfit2d(
-                psf_model_padded, 
-                cutoutcenyx[1], 
-                cutoutcenyx[0], 
-                searchrad=5, 
-                guessfwhm=fwhm_pix, 
-                guesspeak=inject_peak, 
-                refinefit=True)
-
-            postklip_peak, post_fwhm, post_xfit, post_yfit = gaussfit2d(
-                cutout, 
-                cutoutcenyx[1], 
-                cutoutcenyx[0], 
-                searchrad=5, 
-                guessfwhm=fwhm_pix, 
-                guesspeak=inject_peak, 
-                refinefit=True) 
-            
-            # # Plot Final PSF Model
-            # import matplotlib.pyplot as plt
-            # post_sigma = post_fwhm / (2 * np.sqrt(2. * np.log(2.)))
-            # from corgidrp.mocks import gaussian_array
-            # final_model = gaussian_array(array_shape=cutout_shape,
-            #                      sigma=post_sigma,
-            #                      amp=postklip_peak,
-            #                      xoffset=post_xfit-19.,
-            #                      yoffset=post_yfit-19.)
-            
-            # fig,ax = plt.subplots(1,3,
-            #                       sharey=True,
-            #                       layout='constrained',
-            #                       figsize=(12,4))
-            # vmax = np.max(psf_model_padded)
-            # im0 = ax[0].imshow(final_model,origin='lower',
-            #                    vmax=vmax,vmin=-vmax)
-            # plt.colorbar(im0,ax=ax[0])
-            # ax[0].set_title('Final PSF Model')
-            # im1 = ax[1].imshow(cutout,origin='lower',
-            #                    vmax=vmax,vmin=-vmax)
-            # plt.colorbar(im1,ax=ax[1])
-            # ax[1].set_title('Data Cutout')
-            # im2 = ax[2].imshow(cutout-final_model,origin='lower',
-            #                    vmax=vmax,vmin=-vmax)
-            # plt.colorbar(im2,ax=ax[2])
-            # ax[2].set_title('Residuals')
-            # plt.show()
-            
-
-
-            # Get total counts from 2D gaussian fit
-            preklip_counts = np.pi * preklip_peak * pre_fwhm**2 / 4. / np.log(2.)
-            postklip_counts = np.pi * postklip_peak * post_fwhm**2 / 4. / np.log(2.)
-            
-            thrupt = postklip_counts/preklip_counts
+            if total_throughput:
+                # The padded cutout has an integer origin, but the injected
+                # source generally lies between pixels. Preserve that offset.
+                fit_xy = np.asarray(locxy) - data_start_indyx[::-1]
+                fit = fit_2dgaussian(cutout, xypos=fit_xy,
+                                     fit_shape=cutout.shape, fwhm=fwhm_pix, fix_fwhm=False,
+                                     mask=~np.isfinite(cutout))
+                postklip_counts = float(fit.results['flux_fit'][0])
+                post_fwhm = float(fit.results['fwhm_fit'][0])
+                # All frames receive the same unocculted-equivalent flux,
+                # even when optical transmission changes across rolls.
+                reference_scale = this_klmode_scales[0][ll]
+                preklip_counts = reference_scale * reference_flux
+                preklip_peak = np.nanmax(psf_model)
+                pre_fwhm = ct_calibration.ext_hdr['UNOCFWHM']
+                postklip_peak = postklip_counts * 4 * np.log(2.) / (np.pi * post_fwhm**2)
+                thrupt = postklip_counts / preklip_counts
+            else:
+                preklip_peak, pre_fwhm, _, _ = gaussfit2d(
+                    psf_model_padded, cutoutcenyx[1], cutoutcenyx[0],
+                    searchrad=5, guessfwhm=fwhm_pix, guesspeak=inject_peak, refinefit=True)
+                postklip_peak, post_fwhm, _, _ = gaussfit2d(
+                    cutout, cutoutcenyx[1], cutoutcenyx[0],
+                    searchrad=5, guessfwhm=fwhm_pix, guesspeak=inject_peak, refinefit=True)
+                preklip_counts = np.pi * preklip_peak * pre_fwhm**2 / 4. / np.log(2.)
+                postklip_counts = np.pi * postklip_peak * post_fwhm**2 / 4. / np.log(2.)
+                thrupt = postklip_counts / preklip_counts
 
             this_klmode_peakin.append(preklip_peak)
             this_klmode_peakout.append(postklip_peak)
@@ -603,22 +660,8 @@ def meas_klip_thrupt(sci_dataset_in,ref_dataset_in, # pre-psf-subtracted dataset
         # plt.legend()
         # plt.show()
 
-        mean_thrupts = []
-        mean_outfwhms = []
-        # TODO: If no measurements available for a given sep
-        # show warning and add np.nan 
-        for sep in np.unique(seps_arr):
-            this_sep_thrupts = np.where(seps_arr==sep,this_klmode_thrupts,np.nan)
-            mean_thrupt = np.nanmedian(this_sep_thrupts)
-            mean_thrupts.append(mean_thrupt)
+        measurements = np.column_stack((this_klmode_thrupts, this_klmode_outfwhms))
+        for index, sep in enumerate(batch_seps, start=start):
+            results[k + 1, index] = np.nanmedian(measurements[seps_arr == sep], axis=0)
 
-            this_sep_outfwhms = np.where(seps_arr==sep,this_klmode_outfwhms,np.nan)
-            mean_outfwhm = np.nanmedian(this_sep_outfwhms)
-            mean_outfwhms.append(mean_outfwhm)
-
-        thrupts.append(mean_thrupts)
-        outfwhms.append(mean_outfwhms)
-
-    thrupt_arr = np.array([[(sep,sep) for sep in seps],*[[(thrupts[kk][ss],outfwhms[kk][ss]) for ss in range(len(seps))] for kk in range(len(klip_params['numbasis']))]])
-
-    return thrupt_arr
+    return results

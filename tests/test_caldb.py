@@ -359,6 +359,26 @@ def test_default_calibration_dates(tmp_path, monkeypatch):
                 assert (creation_time - generation_end).sec <= 1
 
 
+@pytest.mark.parametrize('dpamname, optical_stop', [
+    ('IMAGING', 'SPAMNAME'), ('PRISM2', 'LSAMNAME'), ('PRISM3', 'FSAMNAME'),
+])
+def test_core_throughput_selection(tmp_path, dpamname, optical_stop):
+    """Prefer matching normalized PSFs for both imaging and spectroscopy."""
+    database = caldb.CalDB(str(tmp_path/'caldb.csv'))
+    legacy = mocks.create_ct_cal(60., nx=1, ny=3)
+    normalized = legacy.copy()
+    normalized.ext_hdr['CTNORM'] = 'UNOCCTOT'
+    for product, filename in [(legacy, 'legacy.fits'), (normalized, 'normalized.fits')]:
+        product.save(str(tmp_path), filename=filename)
+        database.create_entry(product)
+
+    frame = data.Image(np.zeros((5, 5)), pri_hdr=legacy.pri_hdr.copy(), ext_hdr=legacy.ext_hdr.copy())
+    frame.ext_hdr['DPAMNAME'] = dpamname
+    assert database.get_calib(frame, data.CoreThroughputCalibration).is_unocculted_normalized
+    frame.ext_hdr[optical_stop] = 'INCOMPATIBLE_STOP'
+    assert not database.get_calib(frame, data.CoreThroughputCalibration).is_unocculted_normalized
+
+
 def test_dispersion_model_dpam_match():
     """
     get_calib for DispersionModel should select the model whose DPAMNAME matches the frame's

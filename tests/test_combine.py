@@ -488,6 +488,40 @@ def test_prop_err_dq_misaligned():
     assert np.all(np.isnan(errs))
 
 
+@pytest.mark.parametrize('mode', ['ADI', 'RDI', 'ADI+RDI'])
+@pytest.mark.parametrize('new_center', [None, (29.25, 30.5)])
+def test_prop_err_dq_preserves_native_registration(mode, new_center):
+    """Propagating DQ must preserve fractional science and reference centers.
+
+    Args:
+        mode (str): PSF subtraction mode.
+        new_center (tuple or None): Requested output registration center.
+    """
+    science, reference = create_psfsub_dataset(2, 2, [0., 90., 0., 0.],
+                                               data_shape=(61, 61))
+    centers = [(30.499, 29.953), (29.73, 30.16),
+               (30.384, 29.979), (29.88, 30.45)]
+    frames = list(science)+list(reference)
+    for frame, center in zip(frames, centers):
+        frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY'] = center
+        frame.dq[20:23, 38:40] = 4
+    snapshots = [(frame.pri_hdr.copy(), frame.ext_hdr.copy(), frame.data.copy(),
+                  frame.err.copy(), frame.dq.copy()) for frame in frames]
+
+    dqs, errs = combine.prop_err_dq(science, None if mode=='ADI' else reference,
+                                   mode, dq_thresh=4, new_center=new_center)
+
+    assert dqs.shape == (61, 61)
+    assert errs.shape == science.all_err[0].shape
+    assert np.all(np.isnan(errs))
+    for frame, (primary, extension, pixels, errors, quality) in zip(frames, snapshots):
+        assert frame.pri_hdr == primary
+        assert frame.ext_hdr == extension
+        np.testing.assert_array_equal(frame.data, pixels)
+        np.testing.assert_array_equal(frame.err, errors)
+        np.testing.assert_array_equal(frame.dq, quality)
+
+
 def test_derotate_arr_2d():
     """Tests that 2d arrays can be rotated, 
     tests that the array remains unchanged when rotating by 0 degrees,

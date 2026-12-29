@@ -36,7 +36,9 @@ column_dtypes = {
     "FPAMNAME": str,
     "FSAMNAME": str,
     "SPAMNAME": str,
-    "PC_STAT": str
+    "PC_STAT": str,
+    "LSAMNAME": str,
+    "CTNORM": str
 }
 
 default_values = {
@@ -420,12 +422,25 @@ class CalDB:
             dtype = data.SpecFluxCal
             
         elif dtype_label in ['CoreThroughputCalibration']:
-            # filter by focal plane mask
+            # All definitions must match the focal-plane mask and color filter.
             options = self.filter_calib(calibdf, "FPAMNAME", frame_dict['FPAMNAME'], err_if_none=True)
             options = self.filter_calib(options, "CFAMNAME", frame_dict['CFAMNAME'], err_if_none=True)
+            # Order each group by observation date before applying preference.
+            time_distance = np.abs(options['MJD'] - frame_dict['MJD'])
+            options = options.iloc[np.argsort(time_distance.to_numpy(), kind='stable')]
 
-            # sort by closest in time
-            options_sorted = options.iloc[np.argsort(np.abs(options["MJD"] - frame_dict["MJD"]))]
+            # Prefer normalized PSFs matching every optical stop, for all modes.
+            normalized_options = options[options['CTNORM'] == 'UNOCCTOT']
+            for keyword in ('SPAMNAME', 'LSAMNAME', 'FSAMNAME'):
+                normalized_options = normalized_options[
+                    normalized_options[keyword] == frame_dict.get(keyword, '')]
+            # Keep other candidates as fallbacks, including when preferred
+            # files are missing. Legacy products often omit stop metadata.
+            fallback_options = options[options['CTNORM'] != 'UNOCCTOT']
+            options_sorted = pd.concat([normalized_options, fallback_options])
+
+            if options_sorted.empty:
+                raise ValueError('No core throughput calibration with a compatible normalization and optical configuration.')
         elif dtype_label in ['FlatField']:
             # DPAM: IMAGING, POL0, or POL45 only. All other DPAM settings, including PUPIL, use flat = ones
             # CFAM: spectroscopy bands (2F/3F and their sub-filters) and CLEAR use flat = ones
@@ -928,6 +943,18 @@ def initialize():
             _save_default_calibration(pol45_flt4, tvac_pol45_flt4_filename, default_dates[tvac_pol45_flt4_filename])
 
         rescan_needed = True
+
+    # Optical PSFs are generated offline; importing the DRP must not require
+    # PROPER, CorgiSim, model data, or simulation time.
+    packaged_cal_dir = os.path.join(os.path.dirname(__file__), 'data', 'default_calibs')
+    for mode in ('b1_nfov', 'b1_wfov', 'b4_wfov', 'b3_spec', 'b3_specrot'):
+        filename = f'corethroughput_unocc_{mode}.fits'
+        source = os.path.join(packaged_cal_dir, filename)
+        destination = os.path.join(corgidrp.default_cal_dir, filename)
+        if os.path.exists(source) and not os.path.exists(destination):
+            calibration = data.CoreThroughputCalibration(source)
+            calibration.save(filedir=corgidrp.default_cal_dir, filename=filename)
+            rescan_needed = True
 
     if rescan_needed:
         # add default caldb entries

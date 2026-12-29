@@ -282,7 +282,8 @@ def crop(input_dataset, sizexy=None, centerxy=None):
     Crop the Images in a Dataset to a desired field of view. Default behavior is to 
     crop the image to the dark hole region, centered on the pixel intersection nearest 
     to the star location. Assumes 3D Image data is a stack of 2D data arrays, so only 
-    crops the last two indices.
+    crops the last two indices. TGTREF_PHOT imaging keeps the full frame
+    for background photometry unless sizexy is specified.
 
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (any level)
@@ -328,8 +329,8 @@ def crop(input_dataset, sizexy=None, centerxy=None):
                 'SPEC': 9.1,
                 'SPECROT': 9.1
             }
-            # Skip cropping by default if observation is non-coronagraphic
-            if cor_mode == 'OPEN':
+            # Unocculted photometry can use a coronagraphic Lyot stop.
+            if cor_mode == 'OPEN' or (prism == 'IMAGING' and prihdr.get('VISTYPE') == 'CGIVST_CAL_TGTREF_PHOT'):
                 return dataset
             if cor_mode == 'NFOV':
                 # set size to 61 if coronagraph is HLC NFOV

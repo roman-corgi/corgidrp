@@ -311,6 +311,32 @@ def test_noncoron():
 
     assert cropped_dataset.all_data == pytest.approx(test_dataset.all_data)
 
+
+@pytest.mark.parametrize('fpamname', ['ND475', 'OPEN_12'])
+def test_tgtref_phot_crop(fpamname):
+    """Keep unocculted NFOV photometry intact unless a crop size is given."""
+    dataset = make_test_dataset(input_rect_arr_odd)
+    frame = dataset[0]
+    frame.pri_hdr['VISTYPE'] = 'CGIVST_CAL_TGTREF_PHOT'
+    frame.ext_hdr['FPAMNAME'] = fpamname
+    frame.ext_hdr['FSAMNAME'] = 'OPEN'
+    frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY'] = 100., 50.
+    frame.ext_hdr['DETPIX0X'], frame.ext_hdr['DETPIX0Y'] = 0, 0
+    frame.add_extension_hdu('BIAS', np.arange(frame.data.shape[0]))
+
+    output = crop(dataset)[0]
+    np.testing.assert_array_equal(output.data, frame.data)
+    np.testing.assert_array_equal(output.err, frame.err)
+    np.testing.assert_array_equal(output.dq, frame.dq)
+    np.testing.assert_array_equal(output.hdu_list['BIAS'].data, frame.hdu_list['BIAS'].data)
+    for key in ('EACQ_COL', 'EACQ_ROW', 'CRPIX1', 'CRPIX2', 'STARLOCX', 'STARLOCY', 'DETPIX0X', 'DETPIX0Y'):
+        assert output.ext_hdr[key] == frame.ext_hdr[key]
+
+    explicit = crop(dataset, sizexy=21)[0]
+    np.testing.assert_array_equal(explicit.data, frame.data[40:61, 90:111])
+    assert (explicit.ext_hdr['DETPIX0X'], explicit.ext_hdr['DETPIX0Y']) == (90, 40)
+
+
 def test_detpix0_nonzero():
     """ Tests that the detector pixel header keyword is updated correctly if it 
     already exists and is nonzero.

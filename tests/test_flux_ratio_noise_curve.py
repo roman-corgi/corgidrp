@@ -5,6 +5,9 @@ from corgidrp.l4_to_tda import compute_flux_ratio_noise
 import corgidrp.data as data
 import corgidrp.mocks as mocks
 
+from astropy.io import fits
+from unittest.mock import Mock
+
 import pytest
 import warnings
 import numpy as np
@@ -634,6 +637,67 @@ def test_flux_ratio_noise_nsigma_and_correction():
         vals_corr = fc.hdu_list['FRN_CRV'].data[2:]
         vals_5 = f5.hdu_list['FRN_CRV'].data[2:]
         assert np.all(vals_corr >= vals_5 - 1e-15)
+
+
+@pytest.mark.parametrize('location', [None, np.array([[35.2], [14.7]])])
+def test_aperture_contrast_curve(location):
+    """Apply total throughput once using the ND-corrected host aperture."""
+    pri, ext, _, _ = create_default_L4_headers()
+    ext['STARLOCX'], ext['STARLOCY'] = 25., 25.
+    frame = data.Image(np.random.default_rng(42).normal(size=(1, 51, 51)), pri_hdr=pri, ext_hdr=ext)
+    header = fits.Header(dict(THRUTYPE='TOTAL', CTNORM='UNOCCTOT', UNOCMETH='APERTURE', UNOCAPFL=.8,
+                              APRAD=9., APFRAC=1., APMETH='subpixel', APSUBPIX=5, APBGSUB=False,
+                              APBGIN=100., APBGOUT=150., APCENT='xy', APROI=5))
+    throughput = np.array([[[10., 10.], [20., 20.]], [[.12, 2.8], [.12, 2.8]]])
+    frame.add_extension_hdu('TOT_THRU', throughput, header)
+    frame.add_extension_hdu('CT_THRU', np.array([[10., 20.], [.01, .01]]))  # Must be ignored.
+
+    # 80 counts in the core and 20 in the wings, with OD = 1, give 1000 counts.
+    core = mocks.gaussian_array((51, 51), sigma=1.2, xoffset=-10., yoffset=10.)
+    host = data.Image(80.*core/core.sum(), pri_hdr=pri.copy(), ext_hdr=ext.copy())
+    host.data[35, [8, 22]] += 5.
+    host.data[[28, 42], 15] += 5.
+    if location is not None:
+        host.data[15, 35] = 100.  # A brighter source at the transposed coordinates.
+    nd = Mock()
+    nd.interpolate_od.return_value = 1.
+    stars = data.Dataset([host])
+    result = compute_flux_ratio_noise(frame, nd, stars, unocculted_star_loc=location, halfwidth=2.)
+    assert nd.interpolate_od.call_args.args == pytest.approx((15., 35.), abs=.01)
+    noise = measure_noise(frame, np.array([10., 20.]), 2.).T
+    expected = noise*np.pi*2.8**2/(4*np.log(2)*.12*1000.)
+    assert result.hdu_list['FRN_CRV'].data[2:] == pytest.approx(expected, rel=1e-5)
+
+
+def test_total_throughput_stokes_intensity():
+    """Compute the polarimetric contrast curve using only the Stokes I plane."""
+    pri, ext, _, _ = create_default_L4_headers()
+    ext['STARLOCX'], ext['STARLOCY'] = 25., 25.
+    stokes = data.Image(np.random.default_rng(42).normal(size=(4, 51, 51)), pri_hdr=pri, ext_hdr=ext)
+    throughput = np.array([[[10., 10.], [20., 20.]], [[.3, 2.8], [.3, 2.8]]])
+    stokes.add_extension_hdu('TOT_THRU', throughput, fits.Header(dict(THRUTYPE='TOTAL', CTNORM='UNOCCTOT')))
+    host = data.Image(mocks.gaussian_array((51, 51), sigma=2., xoffset=-10., yoffset=10.),
+                      pri_hdr=pri.copy(), ext_hdr=ext.copy())
+    stars = data.Dataset([host])
+    nd = Mock()
+    nd.interpolate_od.return_value = 0.
+    # The single TOT_THRU curve applies to intensity alone. Extract I from the I, Q, U, V cube.
+    with pytest.raises(ValueError, match='Stokes I'):
+        compute_flux_ratio_noise(stokes, nd, stars)
+    intensity = data.get_stokes_intensity_image(stokes)
+    result = compute_flux_ratio_noise(intensity, nd, stars)
+    assert result.hdu_list['FRN_CRV'].data.shape == (3, 2)
+    assert nd.interpolate_od.call_args.args == pytest.approx((15., 35.), abs=.01)
+
+    # TOT_THRU requires strictly increasing separations and unocculted-star normalization.
+    table = intensity.hdu_list['TOT_THRU']
+    table.data[0, 1, 0] = 10.  # Duplicate the first separation.
+    with pytest.raises(ValueError, match='increasing finite separations'):
+        compute_flux_ratio_noise(intensity, nd, stars)
+    table.data[0, 1, 0] = 20.  # Restore the grid before testing CTNORM.
+    table.header['CTNORM'] = 'UNKNOWN'
+    with pytest.raises(ValueError, match='CTNORM=UNOCCTOT'):
+        compute_flux_ratio_noise(intensity, nd, stars)
 
 
 def test_detpix_coordinate_remap():

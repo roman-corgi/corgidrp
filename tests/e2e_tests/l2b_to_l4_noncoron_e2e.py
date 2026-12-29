@@ -10,6 +10,7 @@ import corgidrp.caldb as caldb
 import corgidrp.astrom as astrom
 import corgidrp.data as corgidata
 import corgidrp.check as check
+import corgidrp.fluxcal as fluxcal
 import corgidrp.walker as walker
 import pyklip.fakes
 import pytest
@@ -146,7 +147,9 @@ def test_l2b_to_l3(e2edata_path, e2eoutput_path):
         new_image.pri_hdr.set('VISTYPE', 'CGIVST_CAL_TGTREF_PHOT')
         new_image.ext_hdr.set('CFAMNAME','1F')
         new_image.ext_hdr.set('FSMLOS', "0") # non-coron
-        new_image.ext_hdr.set('LSAMNAME', 'OPEN') # non-coron
+        new_image.ext_hdr.set('LSAMNAME', 'NFOV')
+        new_image.ext_hdr.set('FPAMNAME', 'ND475')
+        new_image.ext_hdr.set('FSAMNAME', 'OPEN')
 
         # Generate proper filename with visitid and current time
         visitid = "0200001999001000001"  # Use consistent visitid
@@ -178,8 +181,9 @@ def test_l2b_to_l3(e2edata_path, e2eoutput_path):
     walker.walk_corgidrp(l2b_data_filelist, "", l2b_to_l3_dir)
 
     #Read in an L3 file
-    l3_filename = glob.glob(os.path.join(l2b_to_l3_dir, "*l3_.fits"))[0]
+    l3_filename = sorted(glob.glob(os.path.join(l2b_to_l3_dir, "*l3_.fits")))[0]
     l3_image = Image(l3_filename)
+    assert l3_image.data.shape == (1024, 1024)
 
     #Check if there's a WCS header
     assert l3_image.ext_hdr['CTYPE1'] == 'RA---TAN'
@@ -280,8 +284,9 @@ def test_l3_to_l4(e2eoutput_path):
     #### Read in the images and test for source detection ###
     ########################################################################
 
-    l4_filename = glob.glob(os.path.join(main_output_dir, "*l4_.fits"))[0]
+    l4_filename = sorted(glob.glob(os.path.join(main_output_dir, "*l4_.fits")))[0]
     combined_image = Image(l4_filename)
+    assert combined_image.data.shape == (1024, 1024)
     assert combined_image.filename == l3_data_filelist[-1].split(os.path.sep)[-1].replace("_l3_", "_l4_")
     
     #Find the sources and get their (x,y) coordinate
@@ -293,6 +298,8 @@ def test_l3_to_l4(e2eoutput_path):
     assert np.isclose(x_source, xcen, atol=1)
     assert np.isclose(y_source, ycen, atol=1)
     assert peakflux == pytest.approx(1000, rel=1e-2)
+    aperture = fluxcal.get_aper_phot_kwargs(combined_image.ext_hdr['CFAMNAME'])
+    assert fluxcal.measure_unocculted_flux(combined_image, aperture) > peakflux
 
 
     #Filename format will be checked in data format test

@@ -6,6 +6,8 @@ import time
 import numpy as np
 import logging
 from pathlib import Path
+from unittest.mock import Mock
+from photutils.psf import CircularGaussianPRF
 import corgidrp
 from astropy.io import fits
 
@@ -13,6 +15,7 @@ from astropy.io import fits
 warnings.filterwarnings("ignore")
 from corgidrp.mocks import (
     create_default_L3_headers,
+    create_default_L4_headers,
     create_flux_image,
     create_pol_flux_image,
     create_mock_stokes_i_image,
@@ -24,6 +27,8 @@ from corgidrp.mocks import (
     make_1d_spec_image
 )
 from corgidrp.data import Image, Dataset, FluxcalFactor, get_stokes_intensity_image, SlitTransmission
+from corgidrp.data import NDFilterSweetSpotDataset
+from corgidrp.measure_companions import extract_single_frame, measure_companions
 from corgidrp.check import verify_header_keywords
 import corgidrp.fluxcal as fluxcal
 import corgidrp.l4_to_tda as l4_to_tda
@@ -957,6 +962,179 @@ def test_pol_abs_fluxcal():
     assert 'alpha_lyr_stis' in str (fluxcal_factor_back_WP1.ext_hdr['HISTORY'])
     assert 'alpha_lyr_stis' in str (fluxcal_factor_back_WP2.ext_hdr['HISTORY'])
     
+
+# Aperture recorded in the B1 core throughput calibration and L4 TOT_THRU.
+B1_APERTURE = dict(APRAD=12., APFRAC=1., APMETH='subpixel', APSUBPIX=5,
+                   APBGSUB=True, APBGIN=100., APBGOUT=150., APCENT='xy', APROI=5)
+
+
+@pytest.fixture
+def aperture_host():
+    """Build a broadened off-center star and a spatially varying ND map."""
+    pri, ext, _, _ = create_default_L4_headers()
+    ext['CFAMNAME'] = '1F'
+    # The host has 80 counts in its core and 20 in the wings, above a flat sky.
+    core = gaussian_array((351, 351), sigma=2., xoffset=-11., yoffset=8.)
+    y, x = np.indices(core.shape)
+    wings = np.abs(np.hypot(x-164, y-183)-9.) < .5
+    host = Image(1.25 + 80.*core/core.sum() + 20.*wings/wings.sum(), pri_hdr=pri, ext_hdr=ext)
+    host.ext_hdr['DETPIX0X'], host.ext_hdr['DETPIX0Y'] = 300, 280
+    # At detector (464, 463) OD = 1, hence the corrected aperture flux is 1000.
+    samples = np.array([[.8, 462., 461.], [.8, 462., 465.], [1.2, 466., 461.], [1.2, 466., 465.]])
+    nd = NDFilterSweetSpotDataset(samples, pri_hdr=pri.copy(), ext_hdr=ext.copy())
+    return host, nd
+
+
+def test_incomplete_stellar_aperture(aperture_host):
+    """Reject missing sky and unusable pixels in the source aperture."""
+    host, _ = aperture_host
+    settings = fluxcal.get_aper_phot_kwargs('1F')
+    cropped = Image(host.data[140:215, 120:195], pri_hdr=host.pri_hdr, ext_hdr=host.ext_hdr)
+    with pytest.raises(ValueError, match='sky annulus'):
+        fluxcal.measure_unocculted_flux(cropped, settings)
+    host.dq[183, 166] = 1
+    with pytest.raises(ValueError, match='masked or nonfinite'):
+        fluxcal.measure_unocculted_flux(host, settings)
+    host.dq[183, 166] = 0
+    host.data[183, 166] = np.nan
+    with pytest.raises(ValueError, match='masked or nonfinite'):
+        fluxcal.measure_unocculted_flux(host, settings)
+
+
+def test_nd_calibration_coverage(aperture_host):
+    """Require ND map coverage at the stellar centroid."""
+    host, nd = aperture_host
+    settings = fluxcal.get_aper_phot_kwargs('1F')
+    host.ext_hdr['DETPIX0X'] += 20
+    with pytest.raises(ValueError, match='map coverage'):
+        fluxcal.measure_unocculted_flux(host, settings, nd_cal=nd)
+    single = NDFilterSweetSpotDataset(np.array([[1., 484., 463.]]), pri_hdr=host.pri_hdr.copy(),
+                                      ext_hdr=nd.ext_hdr.copy())
+    with pytest.raises(ValueError, match='noncollinear'):
+        fluxcal.measure_unocculted_flux(host, settings, nd_cal=single)
+
+
+def test_tgtref_phot_centroid_and_nd_lookup(aperture_host):
+    """Use acquisition coordinates in a north-up frame and correct OD at the detector position."""
+    host, nd = aperture_host
+    host.pri_hdr['VISTYPE'] = 'CGIVST_CAL_TGTREF_PHOT'
+    # After +90 degrees about (175,175), (183,186) becomes (164,183).
+    host.ext_hdr.update(DATALVL='L4', EACQ_COL=183., EACQ_ROW=186., NORTHANG=90.,
+                        STARLOCX=-999., STARLOCY=-999., DETPIX0X=281, DETPIX0Y=277)
+    host.data[240, 230] = 1.e5
+    host.dq[183, 294] = 1
+    before = host.data.copy()
+    measured = fluxcal.measure_unocculted_flux(host, fluxcal.get_aper_phot_kwargs('1F'), nd_cal=nd)
+    assert measured == pytest.approx(1000., rel=1e-5)
+    np.testing.assert_array_equal(host.data, before)
+
+
+def test_open_mask_after_acquisition(aperture_host):
+    """An open-mask offset can exceed the centroid ROI, even with a valid acquisition."""
+    host, _ = aperture_host
+    host.pri_hdr['VISTYPE'] = 'CGIVST_CAL_TGTREF_PHOT'
+    host.ext_hdr.update(EACQ_COL=155., EACQ_ROW=173., FPAMNAME='OPEN_12', NORTHANG=0.)
+    for key in ('STARLOCX', 'STARLOCY'):
+        host.ext_hdr.remove(key, ignore_missing=True)
+    host.data[240, 230] = 1.e5
+    host.data[157, 142] = 1.e4
+    host.dq[157, 142] = 1
+    settings = fluxcal.get_aper_phot_kwargs('1F')
+    assert fluxcal.measure_unocculted_flux(host, settings) == pytest.approx(100., rel=1e-5)
+
+
+@pytest.fixture
+def aperture_companion():
+    """Model a 1% companion after optical transmission of 30% and KLIP recovery of 40%."""
+    pri, ext, _, _ = create_default_L4_headers()
+    ext['CFAMNAME'] = '1F'
+    y, x = np.indices((25, 25))
+    stamp = CircularGaussianPRF(x_0=12., y_0=12., fwhm=2.8, flux=1.)(x, y)
+    calibration = create_ct_cal(60., cenx=512., ceny=512., nx=1, ny=3, psfsize=25)
+    calibration.data[:] = .8*.3*stamp  # Reference aperture encloses 80% of the total.
+    calibration.ct_excam[1] = [502., 512., 522.]
+    calibration.ext_hdr.update(CTCENX=512., CTCENY=512., UNOCFWHM=2.8, UNOCGFLX=.6)
+    ext['STARLOCX'], ext['STARLOCY'] = 50., 50.
+    frame = Image(np.zeros((1, 101, 101)), pri_hdr=pri, ext_hdr=ext)
+    frame.data[0, 48:73, 38:63] = 1000.*.01*.12*stamp
+    throughput = np.array([[[10., 10.], [20., 20.]], [[.12, 2.8], [.12, 2.8]]])
+    frame.add_extension_hdu('TOT_THRU', throughput, fits.Header({'THRUTYPE': 'TOTAL'}))
+    for header in (frame.hdu_list['TOT_THRU'].header, calibration.ext_hdr):
+        header.update(CTNORM='UNOCCTOT', UNOCMETH='APERTURE', UNOCAPFL=.8)
+        header.update(B1_APERTURE)
+    return frame, calibration
+
+
+@pytest.mark.parametrize('correction', ['L4', 'None'])
+def test_aperture_companion_magnitude(aperture_host, aperture_companion, correction, monkeypatch, tmp_path):
+    """Recover 1% contrast and a 5 mag companion from both Vega and a saved zero point."""
+    host, nd = aperture_host
+    frame, calibration = aperture_companion
+    host.pri_hdr['TARGET'] = 'Vega'
+    standard = host.copy()
+    standard.ext_hdr['BUNIT'] = 'photoelectron/s'
+    standard.data *= 10.  # Undo OD = 1 for the absolute standard.
+    vega = Path(calspec_filepath)
+    monkeypatch.setattr(fluxcal, 'get_calspec_file', Mock(return_value=(str(vega), vega.name)))
+    kwargs = fluxcal.get_aper_phot_kwargs('1F')
+    # A smaller aperture excludes the stellar wings and leaves the defaults intact.
+    core_counts = fluxcal.aper_phot(standard, **dict(kwargs, encircled_radius=7.))[0]
+    assert l4_to_tda.calculate_zero_point(standard, 'Vega', 7., kwargs) == pytest.approx(2.5*np.log10(core_counts))
+    assert kwargs['encircled_radius'] == 12.
+    factor = fluxcal.calibrate_fluxcal_aper(standard, phot_kwargs=kwargs)
+    factor.ext_hdr['ZP'] = l4_to_tda.calculate_zero_point(standard, 'Vega', phot_kwargs=kwargs)
+    factor.save(str(tmp_path), filename='absolute.fits')
+    saved = FluxcalFactor(str(tmp_path/'absolute.fits'))
+    assert saved.ext_hdr['ZP'] == pytest.approx(7.5, abs=1e-5)
+
+    if correction == 'L4':
+        # The L4 aperture takes precedence over a subsequently installed calibration.
+        calibration.ext_hdr['APRAD'] = 7.
+        frame.add_extension_hdu('CT_THRU', np.array([[10., 20.], [.01, .01]]))
+        frame = extract_single_frame(frame)
+    else:
+        frame.data /= .4  # Only optical attenuation applies.
+        del frame.hdu_list['TOT_THRU']
+    for calspec in (True, False):
+        result = measure_companions(host, frame, calibration, None, nd_cal=nd, thrp_corr=correction,
+                                    host_star_in_calspec=calspec, fluxcal_factor=saved,
+                                    cand_locs=[(10., 0.)], verbose=False)
+        assert result['counts_ratio'][0] == pytest.approx(.01, rel=1e-4)
+        assert result['companion estimated mag'][0] == pytest.approx(5., abs=1e-4)
+
+
+def test_companion_calibration_limits(aperture_host, aperture_companion):
+    """Reject invalid zero points and use the nearest throughput at the inner edge."""
+    host, nd = aperture_host
+    frame, calibration = aperture_companion
+    factor = make_mock_fluxcal_factor(1., cfam_name='1F')
+    options = dict(nd_cal=nd, host_star_in_calspec=False, fluxcal_factor=factor,
+                   cand_locs=[(10., 0.)], verbose=False)
+    with pytest.raises(ValueError, match='ZP'):
+        measure_companions(host, frame, calibration, None, **options)
+    factor.ext_hdr['ZP'] = 12.5
+    frame.hdu_list['TOT_THRU'].data[0, 0] = 12.
+    with pytest.warns(UserWarning, match='outside the measured TOT_THRU range'):
+        result = measure_companions(host, frame, calibration, None, **options)
+    assert result['counts_ratio'][0] == pytest.approx(.01, rel=1e-4)
+
+
+def test_gaussian_companion_reference(aperture_companion):
+    """Older total-throughput tables allow a broader Gaussian for the observed host."""
+    frame, calibration = aperture_companion
+    header = frame.hdu_list['TOT_THRU'].header
+    for key in ('UNOCMETH', 'UNOCAPFL', *B1_APERTURE):
+        del header[key]
+    y, x = np.indices((51, 51))
+    host_psf = CircularGaussianPRF(x_0=25., y_0=25., fwhm=5., flux=1000.)(x, y)
+    host = Image(host_psf, pri_hdr=frame.pri_hdr.copy(), ext_hdr=frame.ext_hdr.copy())
+    factor = make_mock_fluxcal_factor(1.)
+    factor.ext_hdr['ZP'] = 7.5
+    result = measure_companions(host, frame, calibration, None, host_star_in_calspec=False,
+                                fluxcal_factor=factor, cand_locs=[(10., 0.)], verbose=False)
+    assert result['counts_ratio'][0] == pytest.approx(.01, rel=1e-4)
+    assert result['companion estimated mag'][0] == pytest.approx(5., abs=1e-4)
+
 
 def test_l4_companion_photometry():
     """VAP Test 3: Companion photometry + apparent magnitude validation."""

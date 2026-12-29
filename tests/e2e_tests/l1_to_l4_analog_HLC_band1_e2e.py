@@ -11,7 +11,6 @@ import corgidrp.detector as detector
 import astropy.io.fits as fits
 import corgidrp.walker as walker
 import corgidrp.astrom as astrom
-from corgidrp import corethroughput
 from astropy.io import fits
 import os
 import pytest
@@ -303,7 +302,7 @@ def test_l1_to_l4_analog_HLC_band1_e2e(e2edata_path,e2eoutput_path):
     #   core throughput calibration
     #   flux calibration
     #
-    # We will generate mock calibrations.
+    # Use the default B1 NFOV PSFs and mock the astrometric and flux calibrations.
     
     # Simulated image
     field_path = astrom.default_field_path
@@ -325,39 +324,9 @@ def test_l1_to_l4_analog_HLC_band1_e2e(e2edata_path,e2eoutput_path):
     this_caldb = caldb.CalDB()
     this_caldb.create_entry(astrom_cal)
 
-    # Core Throughput Calibration
-    # Dataset with some CT profile defined in create_ct_interp
-    # The DRP will return an error if it does not find at least one pupil image
-    # Pupil image
-    pupil_image = np.zeros([1024, 1024])
-    # Set it to some known value for a selected range of pixels
-    pupil_image[510:530, 510:530]=1
-    prhd, exthd_pupil, errhdr, dqhdr = mocks.create_default_L3_headers()
-    # DRP
-    # cfam filter
-    exthd_pupil['CFAMNAME'] = '1F'
-    # Add specific values for pupil images:
-        # DPAM=PUPIL, LSAM=OPEN, FSAM=OPEN and FPAM=OPEN_12
-    exthd_pupil['DPAMNAME'] = 'PUPIL'
-    exthd_pupil['LSAMNAME'] = 'OPEN'
-    exthd_pupil['FSAMNAME'] = 'OPEN'
-    exthd_pupil['FPAMNAME'] = 'OPEN_12'
-        
-    data_psf, psf_loc_in, half_psf = mocks.create_ct_psfs(50, cfam_name='1F',
-                                                          n_psfs=100)
-    
-    err = np.ones([1024,1024]) 
-    data_ct_interp = [data.Image(pupil_image,pri_hdr = prhd,
-                                 ext_hdr = exthd_pupil, err = err)]
-    # Set of off-axis PSFs with a CT profile defined in create_ct_interp
-    # First, we need the CT FPM center to create the CT radial profile
-    # We can use a miminal dataset to get to know it
-    data_ct_interp += [data_psf[0]]
-    ct_cal_tmp = corethroughput.generate_ct_cal(corgidrp.data.Dataset(data_ct_interp))
-    # Change the FPAMNAME to match the sim data
-    ct_cal_tmp.ext_hdr['FPAMNAME']='HLC12_C2R5'
-    mocks.rename_files_to_cgi_format(list_of_fits=[ct_cal_tmp], output_dir=calibrations_dir, level_suffix="ctm_cal")
-    this_caldb.create_entry(ct_cal_tmp)
+    # Register the default B1 NFOV calibration in the new test database.
+    ct_path = os.path.join(corgidrp.default_cal_dir, 'corethroughput_unocc_b1_nfov.fits')
+    this_caldb.create_entry(data.CoreThroughputCalibration(ct_path))
 
     # Flux Calibration
     #Create a mock flux calibration file

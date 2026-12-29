@@ -13,10 +13,10 @@ import corgidrp.caldb as caldb
 
 import corgidrp
 from corgidrp.mocks import (create_default_L3_headers, create_ct_psfs,
-    create_ct_interp, create_ct_cal)
+    create_ct_interp, create_ct_cal, gaussian_array)
 from corgidrp.data import (Image, Dataset, FpamFsamCal, CoreThroughputCalibration,
     CoreThroughputMap)
-from corgidrp import corethroughput
+from corgidrp import corethroughput, fluxcal
 from corgidrp import caldb
 
 here = os.path.abspath(os.path.dirname(__file__))
@@ -1170,6 +1170,77 @@ def test_psf_cube_subpixel_centered():
             f'PSF {i} centroid y={cy:.4f} not at central pixel {center_y}'
     print('All PSF stamps in the cube are sub-pixel-centered (issue #368): ', end='')
     print_pass()
+
+
+def test_normalize_ct_calibration(tmp_path):
+    """Preserve relative transmission and the measured reference fluxes through FITS."""
+    calibration = create_ct_cal(60., nx=1, ny=3, psfsize=51)
+    # The wings make the Gaussian, aperture and total fluxes distinct.
+    psf = gaussian_array((51, 51), sigma=1.2, amp=1.) + gaussian_array((51, 51), sigma=5., amp=.05)
+    reference = Image(psf.copy(), pri_hdr=calibration.pri_hdr.copy(), ext_hdr=calibration.ext_hdr.copy())
+    transmission = np.array([.1, .3, .2])
+    calibration.data[:] = transmission[:, None, None]*psf
+    settings = {'encircled_radius': 9., 'background_sub': False}
+    normalized = corethroughput.normalize_ct_calibration(calibration, reference, phot_kwargs=settings)
+    assert not calibration.is_unocculted_normalized
+    np.testing.assert_allclose(calibration.data, transmission[:, None, None]*psf)
+    np.testing.assert_array_equal(reference.data, psf)
+
+    normalized.save(str(tmp_path), filename='ct.fits')
+    loaded = CoreThroughputCalibration(str(tmp_path/'ct.fits'))
+    assert loaded.is_unocculted_normalized
+    np.testing.assert_allclose(loaded.hdu_list['UNOCPSF'].data, psf/psf.sum())
+    np.testing.assert_allclose(loaded.data.sum(axis=(1, 2)), transmission)
+    np.testing.assert_allclose(loaded.ct_excam[2], transmission)
+    assert .4 < loaded.unocculted_gaussian_flux < .9
+    assert .9 < loaded.ext_hdr['UNOCAPFL'] < 1.
+    assert loaded.aperture_parameters(loaded.ext_hdr) == fluxcal.get_aper_phot_kwargs('1F', settings)
+
+
+@pytest.mark.parametrize('reference_value', [0., -1., np.nan])
+def test_invalid_reference_flux(reference_value):
+    """Reject a zero or invalid unocculted reference."""
+    calibration = create_ct_cal(60., nx=1, ny=3)
+    reference = Image(np.full((21, 21), reference_value), pri_hdr=calibration.pri_hdr.copy(),
+                      ext_hdr=calibration.ext_hdr.copy())
+    with pytest.raises(ValueError, match='reference'):
+        corethroughput.normalize_ct_calibration(calibration, reference)
+
+
+def test_incompatible_ct_normalization():
+    """Prevent mixing legacy scalar corrections and normalized PSFs."""
+    calibration = create_ct_cal(60., nx=1, ny=3)
+    with pytest.raises(ValueError, match='UNOCCTOT'):
+        _ = calibration.unocculted_gaussian_flux
+    calibration.ext_hdr.update(CTNORM='UNOCCTOT', UNOCGFLX=-1.)
+    with pytest.raises(ValueError, match='injection recovery'):
+        corethroughput.get_1d_ct(calibration, None, [10., 20.])
+    with pytest.raises(ValueError, match='legacy scalar'):
+        calibration.InterpolateCT(10., 0., None, None)
+    with pytest.raises(ValueError, match='UNOCGFLX'):
+        _ = calibration.unocculted_gaussian_flux
+    del calibration.ext_hdr['CTNORM']
+    with pytest.raises(ValueError, match='requires CTNORM'):
+        _ = calibration.is_unocculted_normalized
+
+
+@pytest.mark.parametrize('key', ['UNOCMETH', 'UNOCAPFL', 'APRAD', 'APBGSUB', 'APROI'])
+def test_incomplete_reference_metadata(key):
+    """An incomplete aperture must never be interpreted as Gaussian photometry."""
+    header = fits.Header(dict(UNOCMETH='APERTURE', UNOCAPFL=.8, APRAD=12., APFRAC=1.,
+                              APMETH='subpixel', APSUBPIX=5, APBGSUB=True, APBGIN=100.,
+                              APBGOUT=150., APCENT='xy', APROI=5))
+    del header[key]
+    with pytest.raises(ValueError, match=key):
+        CoreThroughputCalibration.aperture_parameters(header)
+
+
+@pytest.mark.parametrize('override', [{'encircledd_radius': 8.}, {'centering_method': 'wcs'}])
+def test_invalid_aperture_override(override):
+    """Reject settings that would be ignored or unavailable on a simulated image."""
+    settings = fluxcal.get_aper_phot_kwargs('1F', override)
+    with pytest.raises(ValueError, match='stellar aperture'):
+        CoreThroughputCalibration.validate_aperture_parameters(settings)
 
 
 def teardown_module():

@@ -17,7 +17,6 @@ import corgidrp.astrom as astrom
 import corgidrp.walker as walker
 import corgidrp.caldb as caldb
 import corgidrp.check as check
-from corgidrp import corethroughput
 import shutil
 import logging
 import traceback
@@ -380,40 +379,13 @@ def run_l1_to_l4_e2e_test(l1_datadir, l4_outputdir, processed_cal_path, logger):
     
     this_caldb.create_entry(astrom_cal)
 
-    ###########################
-    #### Make dummy CT cal ####
-    ###########################
-
-    # Dataset with some CT profile defined in create_ct_interp
-    # Pupil image
-    pupil_image = np.zeros([1024, 1024])
-    # Set it to some known value for a selected range of pixels
-    pupil_image[510:530, 510:530]=1
-    prhd, exthd_pupil, errhdr, dqhdr = mocks.create_default_L3_headers()
-    # DRP
-    # cfam filter
-    exthd_pupil['CFAMNAME'] = '1F'
-    # Add specific values for pupil images:
-    # DPAM=PUPIL, LSAM=OPEN, FSAM=OPEN and FPAM=OPEN_12
-    exthd_pupil['DPAMNAME'] = 'PUPIL'
-    exthd_pupil['LSAMNAME'] = 'OPEN'
-    exthd_pupil['FSAMNAME'] = 'OPEN'
-    exthd_pupil['FPAMNAME'] = 'OPEN_12'
-
-    data_psf, psf_loc_in, half_psf = mocks.create_ct_psfs(50, cfam_name='1F',
-    n_psfs=100)
-    ct_dataset0 = data_psf[0]
-    ct_dataset0.ext_hdr['FPAMNAME'] = 'HLC12_C2R1'  # set FPM to a coronagraphic one
-    
-    err = np.ones([1024,1024])
-    data_ct_interp = [ct_dataset0, data.Image(pupil_image,pri_hdr = prhd,
-        ext_hdr = exthd_pupil, err = err)]
-    # Set of off-axis PSFs with a CT profile defined in create_ct_interp
-    # First, we need the CT FPM center to create the CT radial profile
-    # We can use a miminal dataset to get to know it
-    ct_cal_tmp = corethroughput.generate_ct_cal(data.Dataset(data_ct_interp))
-    mocks.rename_files_to_cgi_format(list_of_fits=[ct_cal_tmp], output_dir=calibrations_dir, level_suffix="ctm_cal")
-    this_caldb.create_entry(ct_cal_tmp)
+    # The POL simulation uses a different HLC mask name. Adapt a test copy
+    # of the B1 NFOV PSFs without changing the installed calibration.
+    ct_path = os.path.join(corgidrp.default_cal_dir, 'corethroughput_unocc_b1_nfov.fits')
+    ct_cal = data.CoreThroughputCalibration(ct_path)
+    ct_cal.ext_hdr['FPAMNAME'] = 'HLC12_C2R1'
+    ct_cal.save(filedir=calibrations_dir, filename='mock_pol_b1_nfov.fits')
+    this_caldb.create_entry(ct_cal)
 
     ##########################################
     #### Generate a flux calibration file ####
@@ -433,7 +405,7 @@ def run_l1_to_l4_e2e_test(l1_datadir, l4_outputdir, processed_cal_path, logger):
     fluxcal_fac_pol45 = mocks.make_mock_fluxcal_factor(fluxcal_factor, err = fluxcal_factor_error, cfam_name = '1F', dpam_name = 'POL45')
     fluxcal_fac_pol45.ext_hdr['FPAMNAME'] = 'HLC12_C2R1'
     
-    fluxcal_fac_pol45.pri_hdr["VISITID"] = str(int(prhd['VISITID']) + 1)
+    fluxcal_fac_pol45.pri_hdr["VISITID"] = str(int(fluxcal_fac.pri_hdr['VISITID']) + 1)
 
     mocks.rename_files_to_cgi_format(list_of_fits=[fluxcal_fac_pol45], output_dir=calibrations_dir, level_suffix="abf_cal")
     this_caldb.create_entry(fluxcal_fac_pol45)
@@ -485,7 +457,7 @@ def run_l1_to_l4_e2e_test(l1_datadir, l4_outputdir, processed_cal_path, logger):
     logger.info(f"  - FlatFieldPOL45: {flat45.filename}")
     logger.info(f"  - BadPixelMap: {bp_map.filename}")
     logger.info(f"  - AstrometricCalibration: {astrom_cal.filename}")
-    logger.info(f"  - CTM Calibration: {ct_cal_tmp.filename}")
+    logger.info(f"  - CTM Calibration: {ct_cal.filename}")
     logger.info(f"  - Flux Calibration Factor (POL0): {fluxcal_fac.filename}")
     logger.info(f"  - Flux Calibration Factor (POL45): {fluxcal_fac_pol45.filename}")
     logger.info(f"  - System Mueller Matrix: {system_mm_cal.filename}")

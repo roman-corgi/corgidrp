@@ -5,7 +5,7 @@ from astropy.io import fits
 from scipy.interpolate import interp1d
 import warnings
 from photutils.psf import fit_2dgaussian
-from corgidrp.data import Dataset, Image, FluxcalFactor, SpecFluxCal
+from corgidrp.data import Dataset, Image, FluxcalFactor, SpecFluxCal, CoreThroughputCalibration
 import corgidrp.fluxcal as fluxcal
 from corgidrp import check
 from corgidrp.klip_fm import measure_noise
@@ -598,24 +598,89 @@ def convert_to_flux(input_dataset, fluxcal_factor):
     return flux_dataset
 
 
+def validate_total_throughput(image):
+    """Match the total throughput table to the science planes.
+
+    Args:
+        image (corgidrp.data.Image): KL cube or extracted Stokes I image.
+
+    Returns:
+        corgidrp.data.Image: Validated image with a KL axis for photometry.
+    """
+    hdu = image.hdu_list['TOT_THRU']
+    if hdu.header.get('THRUTYPE') != 'TOTAL' or hdu.header.get('CTNORM') != 'UNOCCTOT':
+        raise ValueError('TOT_THRU must specify THRUTYPE=TOTAL and CTNORM=UNOCCTOT.')
+    if image.data.ndim == 2:
+        # get_stokes_intensity_image returns a single two-dimensional plane.
+        image = image.copy()
+        image.data = image.data[None, ...]
+        image.dq = image.dq[None, ...]
+        image.err = image.err[:, None, ...]
+    values = hdu.data
+    if (values.ndim != 3 or image.data.ndim != 3 or values.shape[0] != 1 + image.data.shape[0]
+            or values.shape[1] < 2 or values.shape[2] != 2):
+        raise ValueError('TOT_THRU must have shape (1 + KL modes, separations >= 2, 2). '
+                         'For polarimetry, extract Stokes I with get_stokes_intensity_image first.')
+    if (not np.all(np.isfinite(values)) or np.any(np.diff(values[0, :, 0]) <= 0)
+            or np.any(values[1:] <= 0)):
+        raise ValueError('TOT_THRU needs increasing finite separations and positive throughput/FWHM.')
+    return image
+
+
+def _gaussian_host_flux(image, nd_cal, initial_xy):
+    """Measure the unocculted Gaussian flux for older contrast products.
+
+    Args:
+        image (corgidrp.data.Image): Unocculted star image.
+        nd_cal (corgidrp.data.NDFilterSweetSpotDataset): ND calibration.
+        initial_xy (tuple or None): Initial (x, y) centroid or None for the peak.
+
+    Returns:
+        float: Integrated Gaussian flux corrected for ND transmission.
+    """
+    if initial_xy is None:
+        row, col = np.unravel_index(np.nanargmax(image.data), image.data.shape)
+    else:
+        col, row = initial_xy
+    # The Gaussian fit requires an odd size on each axis.
+    rows, cols = (size if size % 2 else size - 1 for size in image.data.shape)
+    if not (0 <= row and round(row) < rows and 0 <= col and round(col) < cols):
+        raise IndexError('The guess centroid pixel location for the unocculted star is outside the image bounds.')
+    data = image.data[:rows, :cols]
+    mask = image.dq[:rows, :cols].astype(bool)
+    # Estimate the FWHM from the densest cluster of pixels near half maximum.
+    half_value = data[round(row), round(col)] / 2
+    closest = np.unravel_index(np.argsort(np.abs(data - half_value).ravel())[:20], data.shape)
+    positions = np.vstack(closest)
+    density = gaussian_kde(positions)(positions)
+    half_row, half_col = positions[:, np.argmax(density)]
+    fwhm_guess = 2*np.hypot(half_row - row, half_col - col)
+    fit = fit_2dgaussian(data, xypos=(col, row), fit_shape=(rows, cols), fwhm=fwhm_guess,
+                         fix_fwhm=False, mask=mask, error=None)
+    xs, ys = fit.results['x_fit'], fit.results['y_fit']
+    index = np.argmin(np.hypot(xs - col, ys - row))
+    od = nd_cal.interpolate_od(xs[index], ys[index], image=image)
+    return 10**od * fit.results['flux_fit'][index]
+
+
 def compute_flux_ratio_noise(input_dataset, NDcalibration, unocculted_star_dataset, unocculted_star_loc=None, requested_separations=None, halfwidth=None,
                              nsigma=1, small_sample_correction=False):
     '''
     Uses the PSF-subtracted Dataset frame and its algorithm throughput vs separation to produce a calibrated n-sigma flux-ratio noise curve,
     also accounting for the throughput of the coronagraph. If input_dataset is an Image, it gets temporarily wrapped in a one-frame Dataset.
     It calculates flux ratio noise curve value for each radial separation from the subtracted star location, interpolating KLIP and core throughput values at these input separations.
-    It uses a dataset of unocculted stars and ND transmission to determine the integrated flux of the Gaussian-fit star (where each frame in the dataset is assumed to correspond to the frames
-    in the input_dataset), and an estimate of planet flux per frame of input_dataset is made by calculating the integrated flux of a Gaussian with amplitude equal to
-    the annular noise and FWHM equal to that used for KLIP algorithm throughput for each radial separation.
+    Measure the ND-corrected host with the aperture recorded in TOT_THRU or a Gaussian for older products.
+    Estimate planet flux from a Gaussian with the annular noise amplitude and recovered FWHM.
+    Apply TOT_THRU once or use the historical KL_THRU times CT_THRU correction with a warning.
 
     Args:
         input_dataset (corgidrp.data.Image or corgidrp.data.Dataset): a PSF-subtracted Image or a Dataset of PSF-subtracted Images
         NDcalibration (corgidrp.data.NDFilterSweetSpotDataset): ND filter calibration
         unocculted_star_dataset (corgidrp.data.Dataset): a Dataset of unocculted star Images corresponding to the input Image or the frames in the input Dataset.
             It should have the same number of frames as input_dataset (1-to-1 correspondence); if input_dataset is an Image, it must contain one frame.
-        unocculted_star_loc (2-D float array, optional): array of coordinates of the unocculted stars according to the order given in the unocculted_star_dataset.
-            The array must have shape (2, N), where N is the number of unocculted-star Images. The first row of the array is for row position, and the second row is for column position.
-            If None, the peak pixel location is used for each frame.  Defaults to None.
+        unocculted_star_loc (2-D float array, optional): Initial (row, column) guesses of shape (2, N)
+            for N host images. If omitted, use the recorded TGTREF_PHOT position for aperture
+            photometry when available, falling back to the brightest pixel.
         requested_separations (float array, optional): separations at which to compute the flux ratio noise curve.  If None, the separations used for
             the core throughput are used (e.g., no interpolation needed).  Defaults to None.
         halfwidth (float, optional): halfwidth of the annulus to use for noise calculation.  If None, half
@@ -642,11 +707,32 @@ def compute_flux_ratio_noise(input_dataset, NDcalibration, unocculted_star_datas
         raise ValueError('The number of frames in input_dataset and unocculted_star_dataset must be the same.')
     for i, frame in enumerate(output_dataset.frames):
         pixscale_mas = frame.ext_hdr['PLTSCALE']  
-        klip_tp = frame.hdu_list['KL_THRU'].data[1:,:,0]
-        core_tp = frame.hdu_list['CT_THRU'].data[1]
-        klip_seps = frame.hdu_list['KL_THRU'].data[0,:,0]
-        ct_seps = frame.hdu_list['CT_THRU'].data[0]
-        klip_fwhms = frame.hdu_list['KL_THRU'].data[1:,:,1]
+        total_throughput = 'TOT_THRU' in frame.hdu_list
+        aperture_kwargs = None
+        noise_frame = frame
+        if total_throughput:
+            noise_frame = validate_total_throughput(frame)
+            throughput_hdu = frame.hdu_list['TOT_THRU']
+            aperture_kwargs = CoreThroughputCalibration.aperture_parameters(throughput_hdu.header)
+            klip_tp = throughput_hdu.data[1:, :, 0]
+            klip_seps = throughput_hdu.data[0, :, 0]
+            klip_fwhms = throughput_hdu.data[1:, :, 1]
+            # Reuse the interpolation machinery with a neutral core factor.
+            # A CT_THRU extension, if present, must never be applied again.
+            core_tp = np.ones_like(klip_seps)
+            ct_seps = klip_seps
+        else:
+            for extension_name in ('KL_THRU', 'CT_THRU'):
+                header = frame.hdu_list[extension_name].header
+                if header.get('THRUTYPE') == 'TOTAL' or header.get('CTNORM', '') != '':
+                    raise ValueError('New throughput normalization requires a correctly labeled TOT_THRU extension.')
+            warnings.warn('Using legacy KL_THRU and CT_THRU contrast correction with open-pupil normalization.',
+                          UserWarning, stacklevel=2)
+            klip_tp = frame.hdu_list['KL_THRU'].data[1:,:,0]
+            core_tp = frame.hdu_list['CT_THRU'].data[1]
+            klip_seps = frame.hdu_list['KL_THRU'].data[0,:,0]
+            ct_seps = frame.hdu_list['CT_THRU'].data[0]
+            klip_fwhms = frame.hdu_list['KL_THRU'].data[1:,:,1]
         min_sep = np.max([np.min(klip_seps), np.min(ct_seps)])
         max_sep = np.min([np.max(klip_seps), np.max(ct_seps)])
         if requested_separations is None:
@@ -674,68 +760,19 @@ def compute_flux_ratio_noise(input_dataset, NDcalibration, unocculted_star_datas
         # Mean FWHM across KL modes for small sample correction
         mean_fwhm = np.mean(interp_fwhms, axis=0) if small_sample_correction else None
 
-        annular_noise = measure_noise(frame, requested_separations, halfwidth,
+        annular_noise = measure_noise(noise_frame, requested_separations, halfwidth,
                                       nsigma=nsigma, fwhm=mean_fwhm,
                                       small_sample_correction=small_sample_correction) # in photoelectrons/s
-        # now need to get Fp/Fs
-        # For star flux, Fs:  integrated flux of star modeled as analytic formula for volume under 2-D Gaussian defined
-        # by amplitude and FWHM used for KLIP throughput calculation.  Amplitude found by doing Gaussian fit.
         star_fr = unocculted_star_dataset.frames[i]
-        if unocculted_star_loc is None:
-            peak_row, peak_col = np.where(star_fr.data == np.nanmax(star_fr.data))
-            pos = (peak_row[0], peak_col[0])
+        initial_xy = None
+        if unocculted_star_loc is not None:
+            # The public location array uses (row, column). Both estimators expect (x, y).
+            initial_xy = (unocculted_star_loc[1][i], unocculted_star_loc[0][i])
+        if aperture_kwargs is not None:
+            Fs = fluxcal.measure_unocculted_flux(star_fr, aperture_kwargs, nd_cal=NDcalibration,
+                                                initial_xy=initial_xy)
         else:
-            pos = (unocculted_star_loc[0][i], unocculted_star_loc[1][i])
-        if pos[0] > star_fr.data.shape[0] or pos[1] > star_fr.data.shape[1]:
-            raise ValueError('The guess centroid pixel location for the unocculted star is outside the image bounds.')
-        # fit_shape inupt below must have odd numbers:
-        if np.mod(star_fr.data.shape[0], 2) == 0:
-            row_shape  = star_fr.data.shape[0] - 1
-        else:
-            row_shape = star_fr.data.shape[0]
-        if np.mod(star_fr.data.shape[1], 2) == 0:
-            col_shape  = star_fr.data.shape[1] - 1
-        else:
-            col_shape = star_fr.data.shape[1]
-        fit_shape = (row_shape, col_shape)
-        data = star_fr.data[:row_shape, :col_shape]
-        mask = star_fr.dq.astype(bool)[:row_shape, :col_shape]
-        guess_row, guess_col = pos
-        # Get the value at the max_row and max_col position
-        half_value = data[guess_row, guess_col] / 2
-        # Calculate the absolute difference from half_value for all pixels
-        abs_diff = np.abs(data - half_value)
-        # Get the indices of the 20 smallest differences
-        closest_indices = np.unravel_index(np.argsort(abs_diff.ravel())[:20], data.shape)
-        # to estimate a guess FWHM over a large frame (to ensure a decent fit),
-        # Find the highest-density location among the 20 pixels closest to half the guess star amplitude
-        positions = np.vstack([closest_indices[0], closest_indices[1]])
-        # Perform kernel density estimation
-        kde = gaussian_kde(positions)
-        density = kde(positions)
-        # Find the index of the highest density
-        highest_density_index = np.argmax(density)
-        # Get the row and column of the highest-density location
-        median_row = closest_indices[0][highest_density_index]
-        median_col = closest_indices[1][highest_density_index]
-        fwhm_guess = 2*np.sqrt((median_row-guess_row)**2 + (median_col-guess_col)**2)
-
-        psf_phot = fit_2dgaussian(data, xypos=pos, fit_shape=fit_shape, fwhm=fwhm_guess, fix_fwhm=False,
-                                mask=mask, error=None)
-        star_xs = psf_phot.results['x_fit']
-        star_ys = psf_phot.results['y_fit']
-        # in case more than 1 PSF found:
-        star_ind = np.argmin(np.sqrt((star_xs-guess_col)**2+(star_ys-guess_row)**2))
-        star_x = star_xs[star_ind]
-        star_y = star_ys[star_ind]
-        #TODO perhaps incorporate into ERR in future, and incorporate error in psf_phot argument above (must be non-zero, though)
-        star_err = psf_phot.results['flux_err'][star_ind]
-        # OD (optical density) of the ND filter at the star location.
-        # Pass star_fr so interpolate_od can remap cropped-frame coords to absolute EXCAM.
-        ND_od = NDcalibration.interpolate_od(star_x, star_y, image=star_fr)
-        # integral under the fitted 2-D Gaussian for the unocculted star,
-        # corrected for ND filter attenuation: true_flux = measured_flux * 10**OD
-        Fs = 10**ND_od * psf_phot.results['flux_fit'][star_ind]
+            Fs = _gaussian_host_flux(star_fr, NDcalibration, initial_xy)
         # For planet flux, Fp:  treat the annular noise value as the amplitude of a 2-D Gaussian and use the 
         # same FWHM used for KLIP throughput calculation.  The analytic formula for volume under the Gaussian is the integrated flux.
         noise_amp = annular_noise.T
@@ -746,6 +783,8 @@ def compute_flux_ratio_noise(input_dataset, NDcalibration, unocculted_star_datas
         klip_tp = klip_interp_func(requested_separations)
         ct_interp_func = interp1d(ct_seps, core_tp, kind='linear', fill_value='extrapolate')
         core_tp = ct_interp_func(requested_separations)
+        if total_throughput and (np.any(~np.isfinite(klip_tp)) or np.any(klip_tp <= 0)):
+            raise ValueError('Interpolated total throughput must be finite and positive.')
         frn_vals = (Fp/Fs)/(klip_tp*core_tp)
         # include row for separations in milli-arcseconds (mas)
         requested_mas = requested_separations * pixscale_mas
@@ -754,6 +793,7 @@ def compute_flux_ratio_noise(input_dataset, NDcalibration, unocculted_star_datas
         hdr['BUNIT'] = "Fp/Fs"
         hdr['NSIGMA'] = (nsigma, "Sigma level of noise curve")
         hdr['SSCORR'] = (small_sample_correction, "Mawet+2014 small sample correction applied")
+        hdr['THRUTYPE'] = 'TOTAL' if total_throughput else 'LEGACY'
         hdr['COMMENT'] = "Flux ratio noise curve as a function of radial separation.  First row:  separation radii in pixels.  Second row:  separation radii in mas.  Remaining rows:  flux ratio noise curve values for KL mode truncations."
         frame.add_extension_hdu('FRN_CRV', data = flux_ratio_noise_curve, header=hdr)
         history_msg = 'Added FRN_CRV (nsigma={0}, small_sample_correction={1}).'.format(nsigma, small_sample_correction)
@@ -934,48 +974,25 @@ def find_source(input_image, psf=None, fwhm=2.8, nsigma_threshold=5.0,
     
     return new_image
 
-def calculate_zero_point(image, star_name, encircled_radius, phot_kwargs=None):
-    """
-    Calculate the photometric zero point for a given star image.
-
-    Computes the zero point by comparing the measured photon flux from the image with the apparent magnitude 
-    determined for the star relative to Vega. If no photometry keyword arguments are provided, default values 
-    are used for the aperture photometry parameters.
+def calculate_zero_point(image, star_name, encircled_radius=None, phot_kwargs=None):
+    """Calculate the Vega zero point from the unocculted stellar aperture flux.
 
     Args:
-        image (corgidrp.data.Image): An image containing the star.
-        star_name (str): The name of the star, used to determine its apparent magnitude.
-        encircled_radius (float): The radius within which to sum the counts for aperture photometry.
-        phot_kwargs (dict, optional): A dictionary of keyword arguments for photometry, including parameters 
-            like 'frac_enc_energy', 'method', 'subpixels', 'background_sub', 'r_in', 'r_out', 
-            'centering_method', and 'centroid_roi_radius'. Defaults to a predefined set of parameters if None.
+        image (corgidrp.data.Image): Star image corrected for any ND attenuation.
+        star_name (str): CALSPEC star name or spectrum path.
+        encircled_radius (float, optional): Override the aperture radius in pixels.
+        phot_kwargs (dict, optional): Overrides for the filter's aperture settings.
 
     Returns:
-        zp (float): The computed zero point based on the apparent magnitude and the measured counts sum.
+        float: Zero point in magnitudes.
     """
-    if phot_kwargs is None:
-        phot_kwargs = {
-            'frac_enc_energy': 1.0,
-            'method': 'subpixel',
-            'subpixels': 5,
-            'background_sub': False,
-            'r_in': 5,
-            'r_out': 10,
-            'centering_method': 'xy',
-            'centroid_roi_radius': 5
-        }
-
-    # Compute apparent magnitude of this star compared to Vega in this band
-    mag_dataset = determine_app_mag(image, star_name)
-    
-    # Get the apparent magnitude from the updated dataset
-    app_mag = mag_dataset[0].ext_hdr["APP_MAG"]
-
-    # Compute zero point using real measured photons
-    ap_sum = fluxcal.aper_phot(image, encircled_radius, **phot_kwargs, centering_initial_guess=None)
-    zp = app_mag + 2.5 * np.log10(ap_sum)
-
-    return zp
+    aperture_kwargs = fluxcal.get_aper_phot_kwargs(image.ext_hdr['CFAMNAME'], phot_kwargs)
+    if encircled_radius is not None:
+        aperture_kwargs['encircled_radius'] = encircled_radius
+    initial_xy = aperture_kwargs.pop('centering_initial_guess', None)
+    ap_sum = fluxcal.measure_unocculted_flux(image, aperture_kwargs, initial_xy=initial_xy)
+    app_mag = determine_app_mag(image, star_name)[0].ext_hdr["APP_MAG"]
+    return app_mag + 2.5 * np.log10(ap_sum)
 
 def calc_pol_p_and_pa_image(input_Image):
     """Compute polarization intensity, fractional polarization, and EVPA from Stokes maps.

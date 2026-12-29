@@ -607,19 +607,17 @@ def do_psf_subtraction(input_dataset,
             star. If not provided, references will be searched for in the input dataset.
         outdir (str or path, optional): path to output directory. Defaults to "KLIP_SUB".
         fileprefix (str, optional): prefix of saved output files. Defaults to "".
-        measure_klip_thrupt (bool, optional): Whether to measure KLIP throughput via injection-recovery. Separations 
-            and throughput levels for each separation and KL mode are saved in Dataset[0].hdu_list['KL_THRU'].
-            Defaults to True.
-        measure_1d_core_thrupt (bool, optional): Whether to measure the core throughput as a function of separation. 
-            Separations and throughput levels for each separation are saved in Dataset[0].hdu_list['CT_THRU'].
-            Defaults to True.
+        measure_klip_thrupt (bool, optional): Save injection recovery in KL_THRU or, for
+            UNOCCTOT PSFs, combined optical and algorithm throughput in TOT_THRU. Defaults to True.
+        measure_1d_core_thrupt (bool, optional): Save CT_THRU with separations and core
+            throughput. With TOT_THRU the core values are NaN. Defaults to True.
         cand_locs (list of tuples, optional): Locations of known off-axis sources, so we don't inject a fake 
             PSF too close to them. This is a list of tuples (sep_pix,pa_degrees) for each source. Defaults to [].
         kt_seps (np.array, optional): Separations (in pixels from the star center) at which to inject fake 
             PSFs for KLIP throughput calibration. If not provided, a linear spacing of separations between the IWA & OWA 
             will be chosen.
         kt_pas (np.array, optional): Position angles (in degrees counterclockwise from north/up) at which to inject fake 
-            PSFs at each separation for KLIP throughput calibration. Defaults to [0.,90.,180.,270.].
+            PSFs at each separation for KLIP throughput calibration. Defaults to five evenly spaced angles.
         kt_snr (float, optional): SNR of fake signals to inject during KLIP throughput calibration. Defaults to 20.
         num_processes (int): number of processes for parallelizing the PSF subtraction
         dq_thresh (int): DQ threshold for considering a pixel bad. Defaults to 1.
@@ -637,7 +635,26 @@ def do_psf_subtraction(input_dataset,
     
     # Need CT calibration object to measure KLIP throughput and 1D core throughput
     if measure_klip_thrupt or measure_1d_core_thrupt:
-        assert ct_calibration != None
+        if ct_calibration is None:
+            raise ValueError('A core throughput calibration is required for throughput measurement.')
+    total_throughput = ct_calibration is not None and ct_calibration.is_unocculted_normalized
+    if total_throughput:
+        # Validate before running an expensive science reduction.
+        ct_calibration.unocculted_gaussian_flux
+        aperture_kwargs = ct_calibration.aperture_parameters(ct_calibration.ext_hdr)
+        if measure_klip_thrupt and ct_calibration.ext_hdr.get('CTMODE', '').startswith('B3_'):
+            raise ValueError('Spectroscopy total-throughput recovery is not implemented.')
+        if measure_klip_thrupt and aperture_kwargs is None:
+            warnings.warn('This CT calibration uses Gaussian stellar flux. Use an aperture-calibrated '
+                          'PSF library to measure throughput with matched stellar apertures.',
+                          UserWarning, stacklevel=2)
+        if measure_1d_core_thrupt and not measure_klip_thrupt:
+            raise ValueError('UNOCCTOT PSFs require injection recovery, not a scalar core correction. measure_klip_thrupt must be True if measure_1d_core_thrupt=True')
+        if measure_klip_thrupt:
+            for frame in sci_dataset:
+                for keyword in ('CFAMNAME', 'FPAMNAME', 'SPAMNAME', 'LSAMNAME', 'FSAMNAME'):
+                    if frame.ext_hdr.get(keyword) != ct_calibration.ext_hdr.get(keyword):
+                        raise ValueError(f'The normalized throughput calibration does not match science {keyword}.')
 
     # Use input reference dataset if provided
     if not reference_star_dataset is None:
@@ -871,7 +888,7 @@ def do_psf_subtraction(input_dataset,
         # Use same KLIP parameters
         klip_params = klip_kwargs.copy()
         klip_params['outdir'] = outdir
-        klip_params['fileprefix'] = fileprefix,
+        klip_params['fileprefix'] = fileprefix
         
         if cand_locs is None:
             cand_locs = []
@@ -887,56 +904,52 @@ def do_psf_subtraction(input_dataset,
                             num_processes=num_processes
                             )
         thrupt_hdr = fits.Header()
-        # Core throughput values on EXCAM wrt pixel (0,0) (not a "CT map", which is
-        # wrt FPM's center 
-        # thrupt_hdr['COMMENT'] = ('KLIP Throughput and retrieved FWHM as a function of separation for each KLMode '
-        #                         '(r, KL1, KL2, ...) = (data[0], data[1], data[2]). The last axis contains the'
-        #                         'KL throughput in the 0th index and the FWHM in the 1st index')
-        thrupt_hdr['COMMENT'] = ('array of shape (N,n_seps,2), where N is 1 + the number of KL mode truncation choices and n_seps '
-            'is the number of separations (in pixels from the star center) sampled. Index 0 contains the separations sampled (twice, to fill up the last axis of dimension 2), and each following index '
-            'contains the dimensionless KLIP throughput and FWHM in pixels measured at each separation for each KL mode '
-            'truncation choice. An example for 4 KL mode truncation choices, using r1 and r2 for separations and n_seps=2: '
-            '[ [[r1,r1],[r2,r2]], '
-            '[[KL_thpt_r1_KL1, FWHM_r1_KL1],[KL_thpt_r2_KL1, FWHM_r2_KL1]], '
-            '[[KL_thpt_r1_KL2, FWHM_r1_KL2],[KL_thpt_r2_KL2, FWHM_r2_KL2]], '
-            '[[KL_thpt_r1_KL3, FWHM_r1_KL3],[KL_thpt_r2_KL3, FWHM_r2_KL3]], '
-            '[[KL_thpt_r1_KL4, FWHM_r1_KL4],[KL_thpt_r2_KL4, FWHM_r2_KL4]] ]')
-        thrupt_hdr['UNITS'] = 'Separation: EXCAM pixels. KLIP throughput: values between 0 and 1. FWHM: EXCAM pixels'
-        thrupt_hdu_list = [fits.ImageHDU(data=klip_thpt, header=thrupt_hdr, name='KL_THRU')]
-        
-        dataset_out[0].hdu_list.extend(thrupt_hdu_list)
-    
-        # Save throughput as an extension on the psf-subtracted Image
-
-        # Add history msg
-        history_msg = f'KLIP throughput measured and saved to Image class HDU List extension "KL_THRU".'
-        dataset_out.update_after_processing_step(history_msg)
+        thrupt_hdr['COMMENT'] = ('Row 0 repeats each separation in both columns. Subsequent rows '
+                                 'give throughput and recovered FWHM for each KL mode cutoff.')
+        if total_throughput:
+            throughput_name = 'TOT_THRU'
+            thrupt_hdr['THRUTYPE'] = ('TOTAL', 'Combined optical and algorithm throughput')
+            thrupt_hdr['CTNORM'] = ('UNOCCTOT', 'PSFs scaled by unocculted total flux')
+            thrupt_hdr['UNOCGFLX'] = (ct_calibration.unocculted_gaussian_flux, 'Normalized reference Gaussian flux')
+            thrupt_hdr['CTCALFN'] = ct_calibration.filename
+            thrupt_hdr['UNITS'] = 'Separation: EXCAM pixels. Total throughput: dimensionless. FWHM: EXCAM pixels'
+            if aperture_kwargs is not None:
+                # TDA can reproduce the stellar measurement from the L4 file alone.
+                thrupt_hdr['UNOCMETH'] = ct_calibration.ext_hdr['UNOCMETH']
+                thrupt_hdr['UNOCAPFL'] = (ct_calibration.ext_hdr['UNOCAPFL'], 'Normalized stellar aperture flux')
+                for key in ct_calibration.APERTURE_KEYWORDS.values():
+                    thrupt_hdr[key] = ct_calibration.ext_hdr[key]
+                thrupt_hdr.add_history('Stellar aperture in pixels, ' + ', '.join(
+                    f'{key}={thrupt_hdr[key]}' for key in ct_calibration.APERTURE_KEYWORDS.values()))
+                thrupt_hdr['COMMENT'] = 'Recovered Gaussian flux / equally scaled stellar aperture flux.'
+            else:
+                thrupt_hdr['COMMENT'] = 'Recovered Gaussian flux / equally scaled stellar Gaussian flux.'
+        else:
+            throughput_name = 'KL_THRU'
+            thrupt_hdr['UNITS'] = 'Separation: EXCAM pixels. KLIP throughput: values between 0 and 1. FWHM: EXCAM pixels'
+        dataset_out[0].add_extension_hdu(throughput_name, klip_thpt, header=thrupt_hdr)
+        dataset_out.update_after_processing_step(f'Throughput measured and saved in {throughput_name}.')
 
     if measure_1d_core_thrupt:
-        
-        # Use the same separations as for KLIP throughput
         if measure_klip_thrupt:
-            seps = dataset_out[0].hdu_list['KL_THRU'].data[0,:,0]
+            seps = klip_thpt[0, :, 0]
         else:
-            seps = np.array([5.,10.,15.,20.,25.,30.,35.])
-
-        ct_1d = get_1d_ct(ct_calibration,dataset_out[0],seps)
-
+            seps = np.arange(5., 36., 5.)
         ct_hdr = fits.Header()
-        # Core throughput values on EXCAM wrt pixel (0,0) (not a "CT map", which is
-        # wrt FPM's center 
-        ct_hdr['COMMENT'] = ('KLIP Throughput as a function of separation for each KLMode '
-                                '(r, KL1, KL2, ...) = (data[0], data[1], data[2])')
-        ct_hdr['UNITS'] = 'Separation: EXCAM pixels. CT throughput: values between 0 and 1.'
-        ct_hdu_list = [fits.ImageHDU(data=ct_1d, header=ct_hdr, name='CT_THRU')]
-        
-        dataset_out[0].hdu_list.extend(ct_hdu_list)
-        # Save throughput as an extension on the psf-subtracted Image
-
-        # Add history msg
-        history_msg = f'1D CT throughput measured and saved to Image class HDU List extension "CT_THRU".'
+        if total_throughput:
+            # Preserve the L4 array layout without supplying a second correction.
+            ct_1d = np.vstack((seps, np.full(seps.shape, np.nan)))
+            ct_hdr['COMMENT'] = 'Core throughput is included in TOT_THRU. Row 1 is unused (NaN).'
+            ct_hdr['UNITS'] = 'Separation: EXCAM pixels. Core throughput: unused.'
+            history_msg = 'CT_THRU contains only separations because TOT_THRU includes core throughput.'
+        else:
+            ct_1d = get_1d_ct(ct_calibration, dataset_out[0], seps)
+            ct_hdr['COMMENT'] = 'Row 0 gives the separations and row 1 gives the core throughput.'
+            ct_hdr['UNITS'] = 'Separation: EXCAM pixels. CT throughput: values between 0 and 1.'
+            history_msg = '1D core throughput measured and saved in CT_THRU.'
+        dataset_out[0].add_extension_hdu('CT_THRU', ct_1d, header=ct_hdr)
         dataset_out.update_after_processing_step(history_msg)
-            
+
     return dataset_out
 
 
@@ -1988,19 +2001,15 @@ def combine_polarization_states(input_dataset,
             if measuring KLIP throughput or 1D core throughput. Defaults to None.
         reference_star_dataset (corgidrp.data.Dataset, optional): For PSF Subtraction. a dataset of Images of the reference 
             star. If not provided, references will be searched for in the input dataset.
-        measure_klip_thrupt (bool, optional): For PSF Subtraction. Whether to measure KLIP throughput via injection-recovery. Separations 
-            and throughput levels for each separation and KL mode are saved in Dataset[0].hdu_list['KL_THRU']. 
-            Defaults to False.
-        measure_1d_core_thrupt (bool, optional): For PSF Subtraction. Whether to measure the core throughput as a function of separation. 
-            Separations and throughput levels for each separation are saved in Dataset[0].hdu_list['CT_THRU'].
-            Defaults to True.
+        measure_klip_thrupt (bool, optional): Save KL_THRU or TOT_THRU for Stokes I. Defaults to True.
+        measure_1d_core_thrupt (bool, optional): Save CT_THRU as in do_psf_subtraction. Defaults to True.
         cand_locs (list of tuples, optional): For PSF Subtraction. Locations of known off-axis sources, so we don't inject a fake 
             PSF too close to them. This is a list of tuples (sep_pix,pa_degrees) for each source. Defaults to [].
         kt_seps (np.array, optional): For PSF Subtraction. Separations (in pixels from the star center) at which to inject fake 
             PSFs for KLIP throughput calibration. If not provided, a linear spacing of separations between the IWA & OWA 
             will be chosen.
         kt_pas (np.array, optional): For PSF Subtraction. Position angles (in degrees counterclockwise from north/up) at which to inject fake 
-            PSFs at each separation for KLIP throughput calibration. Defaults to [0.,90.,180.,270.].
+            PSFs at each separation for KLIP throughput calibration. Defaults to five evenly spaced angles.
         kt_snr (float, optional): For PSF Subtraction. SNR of fake signals to inject during KLIP throughput calibration. Defaults to 20.
         num_processes (int): For PSF Subtraction. number of processes for parallelizing the PSF subtraction
         klip_kwargs: For PSF Subtraction. Additional keyword arguments to be passed to pyKLIP fm.klip_dataset, as defined `here <https://pyklip.readthedocs.io/en/latest/pyklip.html#pyklip.fm.klip_dataset>`. 
@@ -2195,11 +2204,10 @@ def combine_polarization_states(input_dataset,
 
     updated_dataset = data.Dataset([output_frame])
 
-    #Append the KL_THRU HDU if it exists in the psf_subtracted_dataset
-    if 'KL_THRU' in psf_subtracted_dataset.frames[0].hdu_list:
-        updated_dataset.frames[0].hdu_list.append(psf_subtracted_dataset.frames[0].hdu_list['KL_THRU'])
-    if 'CT_THRU' in psf_subtracted_dataset.frames[0].hdu_list:
-        updated_dataset.frames[0].hdu_list.append(psf_subtracted_dataset.frames[0].hdu_list['CT_THRU'])
+    # Carry the applicable throughput definition through Stokes combination.
+    for hdu in psf_subtracted_intensity.hdu_list:
+        if hdu.name in ('KL_THRU', 'TOT_THRU', 'CT_THRU'):
+            updated_dataset[0].add_extension_hdu(hdu.name, hdu.data.copy(), hdu.header.copy())
 
     history_msg = f"Combined polarization states, performed PSF subtraction, and rotated data north-up. Final output size: {output_frame.data.shape}"
     updated_dataset.update_after_processing_step(history_msg)

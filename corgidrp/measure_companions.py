@@ -1,6 +1,8 @@
 import os
+import warnings
 import numpy as np
 from astropy.table import Table
+from photutils.psf import fit_2dgaussian
 import corgidrp.fluxcal as fluxcal
 import corgidrp.klip_fm as klip_fm
 from corgidrp.data import Image, Dataset
@@ -33,19 +35,22 @@ def measure_companions(
     Measure companion properties in a coronagraphic image and return a table with companion position, flux ratio, and apparent magnitude.
     
     Args:
-        host_star_image (corgidrp.data.Image): Unocculted 2-D image of the host star (potentially corrected for ND transmission)
+        host_star_image (corgidrp.data.Image): Unocculted host image measured with the
+            aperture recorded in the throughput product, or a Gaussian for older products.
         psf_sub_image (corgidrp.data.Image): PSF-subtracted image with companions.
         ct_cal (corgidrp.data.CoreThroughputCalibration): Core throughput calibration data.
         fpam_fsam_cal (corgidrp.data.FpamFsamCal): Transformation calibration data.
         nd_cal (corgidrp.data.NDFilterSweetSpotDataset): ND calibration if host_star_image has not been corrected for ND. If None,
             no correction will be done.
-        phot_method (str): Photometry method to use ('aperture' or 'gauss2d').
+        phot_method (str): Companion photometry ('aperture' or 'gauss2d') when
+            thrp_corr is "None". L4 correction fits a Gaussian to the companion.
         photometry_kwargs (dict): Dictionary of keyword arguments for photometry.
-        fluxcal_factor (corgidrp.Data.FluxcalFactor): Flux calibration factor object.
+        fluxcal_factor (corgidrp.data.FluxcalFactor): Calibration with a matching ZP for non-CALSPEC hosts.
         host_star_in_calspec (bool): Flag indicating whether to use host star magnitude from calspec.
-        thrp_corr (str): How to do the algorithm throughput estimation to measure the flux. Options are:
-                         1) "L4", which uses the algorithm throughput calculated from L3 -> L4 processing
-                         2) "None", which ignorees algorithm throughput
+        thrp_corr (str): How to correct throughput when measuring flux. Options are:
+                         1) "L4", which uses TOT_THRU with UNOCCTOT calibrations,
+                         or KL_THRU with legacy calibrations (deprecated)
+                         2) "None", which ignores algorithm throughput
                          3) "KLIP-FM", which forward models the PSF through KLIP (requires passing in 
                          coronagraphic_dataset and refstar_dataset, if RDI). [not implemented]
         coronagraphic_dataset (corgidrp.data.Dataset): Dataset containing coronagraphic images.
@@ -60,31 +65,75 @@ def measure_companions(
     
     Returns:
         result_table (astropy.table.Table): Table containing companion measurements.
-    """
-    # Measure counts of the host star image
-    guess_index = np.unravel_index(np.nanargmax(host_star_image.data), host_star_image.data.shape)
-    host_star_peakflux, host_star_fwhm, x_host, y_host = pyklip.fakes.gaussfit2d(host_star_image.data, guess_index[1], guess_index[0], searchrad=7, guessfwhm=3, 
-                                                        guesspeak=np.nanmax(host_star_image.data), refinefit=True)
-    # host_star_counts, _ = measure_counts(ref_star_dataset[0], phot_method, None, **photometry_kwargs)
-    
-    # correct host star counts for ND if ND cal is provided: true_flux = measured_flux * 10**OD
-    if nd_cal is not None:
-        # Pass host_star_image so interpolate_od can remap cropped-frame coords to absolute EXCAM.
-        od_val = nd_cal.interpolate_od(x_host, y_host, image=host_star_image)
-        host_star_peakflux *= 10**od_val
-    
 
-    # measure peak flux in CT dataset and use as CT=1
-    _, _, ct = ct_cal.ct_excam
-    max_index = np.argmax(ct)
-    ct_max_frame = ct_cal.data[int(max_index)]
-    guess_index = np.unravel_index(np.nanargmax(ct_max_frame), ct_max_frame.shape)
-    ct_psf_peakflux, ct_psf_fwhm, _, _ = pyklip.fakes.gaussfit2d(ct_max_frame, guess_index[1], guess_index[0], searchrad=7, guessfwhm=3, 
-                                                        guesspeak=np.nanmax(ct_max_frame), refinefit=True)
-    # reference_psf_counts, _ = measure_counts(ref_psf_min_mask_effect, phot_method, None, **photometry_kwargs)
-    
-    # flux ratio between host star and CT star to scale CT PSFs
-    host_to_ct_psf_ratio = (host_star_peakflux * host_star_fwhm**2) / (ct_psf_peakflux * ct_psf_fwhm**2)
+    Raises:
+        ValueError: Throughput metadata or calibration normalization is incompatible.
+        NotImplementedError: KLIP-FM correction is requested.
+    """
+    normalized = ct_cal.is_unocculted_normalized
+    photometry_header = ct_cal.ext_hdr
+    if normalized and thrp_corr == "L4":
+        if 'TOT_THRU' not in psf_sub_image.hdu_list:
+            raise ValueError('UNOCCTOT companion photometry requires TOT_THRU for L4 correction.')
+        psf_sub_image = l4_to_tda.validate_total_throughput(psf_sub_image)
+        # Use the estimator recorded at injection, even if the calibration has since changed.
+        photometry_header = psf_sub_image.hdu_list['TOT_THRU'].header
+    elif not normalized:
+        if thrp_corr == "L4":
+            if 'TOT_THRU' in psf_sub_image.hdu_list:
+                raise ValueError('A normalized calibration is required with TOT_THRU.')
+            warnings.warn(
+                'Companion photometry with KL_THRU is deprecated. Reprocess the L3 data '
+                'with a UNOCCTOT calibration to produce TOT_THRU.',
+                FutureWarning, stacklevel=2)
+        else:
+            warnings.warn('Legacy companion photometry uses an open-pupil core throughput calibration.',
+                          UserWarning, stacklevel=2)
+
+    if normalized:
+        aperture_kwargs = ct_cal.aperture_parameters(photometry_header)
+        ct_psf_fwhm = ct_cal.ext_hdr['UNOCFWHM']
+        if aperture_kwargs is not None:
+            reference_flux = photometry_header['UNOCAPFL']
+            unocculted_counts = fluxcal.measure_unocculted_flux(host_star_image, aperture_kwargs, nd_cal=nd_cal)
+        else:
+            # Older TOT_THRU products used a Gaussian with a free host FWHM.
+            reference_flux = ct_cal.unocculted_gaussian_flux
+            row, col = np.unravel_index(np.nanargmax(host_star_image.data), host_star_image.data.shape)
+            fit_shape = tuple(size if size % 2 else size - 1 for size in host_star_image.data.shape)
+            fit = fit_2dgaussian(host_star_image.data, xypos=(col, row), fit_shape=fit_shape,
+                                 fwhm=ct_psf_fwhm, fix_fwhm=False, mask=host_star_image.dq.astype(bool))
+            unocculted_counts = float(fit.results['flux_fit'][0])
+            if nd_cal is not None:
+                x_host, y_host = float(fit.results['x_fit'][0]), float(fit.results['y_fit'][0])
+                unocculted_counts *= 10**nd_cal.interpolate_od(x_host, y_host, image=host_star_image)
+            if not np.isfinite(unocculted_counts) or unocculted_counts <= 0:
+                raise ValueError('The host star Gaussian flux must be finite and positive.')
+        host_to_ct_psf_ratio = unocculted_counts / reference_flux
+    else:
+        guess_index = np.unravel_index(np.nanargmax(host_star_image.data), host_star_image.data.shape)
+        host_star_peakflux, host_star_fwhm, x_host, y_host = pyklip.fakes.gaussfit2d(
+            host_star_image.data, guess_index[1], guess_index[0], searchrad=7, guessfwhm=3,
+            guesspeak=np.nanmax(host_star_image.data), refinefit=True)
+        if nd_cal is not None:
+            host_star_peakflux *= 10**nd_cal.interpolate_od(x_host, y_host, image=host_star_image)
+
+        # Preserve the historical far-off-axis PSF brightness convention.
+        max_index = np.argmax(ct_cal.ct_excam[2])
+        ct_max_frame = ct_cal.data[int(max_index)]
+        guess_index = np.unravel_index(np.nanargmax(ct_max_frame), ct_max_frame.shape)
+        ct_psf_peakflux, ct_psf_fwhm, _, _ = pyklip.fakes.gaussfit2d(
+            ct_max_frame, guess_index[1], guess_index[0], searchrad=7, guessfwhm=3,
+            guesspeak=np.nanmax(ct_max_frame), refinefit=True)
+        host_to_ct_psf_ratio = (host_star_peakflux * host_star_fwhm**2) / (ct_psf_peakflux * ct_psf_fwhm**2)
+
+    if not host_star_in_calspec:
+        if fluxcal_factor is None:
+            raise ValueError("Provide fluxcal_factor or set host_star_in_calspec=True.")
+        zero_point = fluxcal_factor.ext_hdr.get('ZP')
+        if not isinstance(zero_point, (int, float)) or not np.isfinite(zero_point):
+            raise ValueError("A finite ZP is required in fluxcal_factor.ext_hdr. "
+                             "Use calculate_zero_point with the same stellar photometry settings.")
 
     # Get the star and mask location from the PSF-subtracted image header.
     x_star = psf_sub_image.ext_hdr.get('STARLOCX')
@@ -137,24 +186,36 @@ def measure_companions(
 
             # measure flux at plaent position
             psf_sub_frame = psf_sub_image.data[kl_mode_idx]
-            comp_peakflux, comp_fwhm, x_comp, y_comp = pyklip.fakes.gaussfit2d(psf_sub_frame, x_psf, y_psf, searchrad=7, 
-                                                                               guessfwhm=host_planet_loc_fwhm, 
-                                                                               guesspeak=psf_sub_frame[y_psf_int, x_psf_int], 
-                                                                               refinefit=True)
+            if normalized:
+                fit_shape = tuple(2*size+1 for size in nearest_psf.shape)
+                fit = fit_2dgaussian(psf_sub_frame, xypos=(x_psf, y_psf), fit_shape=fit_shape,
+                                     fwhm=host_planet_loc_fwhm, fix_fwhm=False,
+                                     mask=psf_sub_image.dq[kl_mode_idx].astype(bool))
+                psf_sub_counts = float(fit.results['flux_fit'][0])
+                x_comp, y_comp = float(fit.results['x_fit'][0]), float(fit.results['y_fit'][0])
+            else:
+                comp_peakflux, comp_fwhm, x_comp, y_comp = pyklip.fakes.gaussfit2d(
+                    psf_sub_frame, x_psf, y_psf, searchrad=7, guessfwhm=host_planet_loc_fwhm,
+                    guesspeak=psf_sub_frame[y_psf_int, x_psf_int], refinefit=True)
+                psf_sub_counts = np.pi * comp_peakflux * comp_fwhm**2 / 4. / np.log(2.) # total integrated flux for saving
             meas_sep_pix = np.sqrt((x_comp - x_star)**2 + (y_comp - y_star)**2)
-            psf_sub_counts = np.pi * comp_peakflux * comp_fwhm**2 / 4. / np.log(2.) # total integrated flux for saving
-
-            # interpolate algorithm throhgput from L4 data product 
-            algo_thrp_data = psf_sub_image.hdu_list['KL_THRU'].data
-            algo_thrp_seps = algo_thrp_data[0,:,0]
-            algo_thrp = algo_thrp_data[1:][kl_mode_idx, :, 0]
-            thrp_fwhms = algo_thrp_data[1:][kl_mode_idx, :, 1]
-
-            this_thrp = np.interp(meas_sep_pix, algo_thrp_seps, algo_thrp)
-            this_fwhm = np.interp(meas_sep_pix, algo_thrp_seps, thrp_fwhms)
-
-            # correct for KLIP throughput and calculate flux ratio
-            companion_host_ratio = (comp_peakflux / this_thrp) / host_planet_loc_peakflux 
+            extension_name = 'TOT_THRU' if normalized else 'KL_THRU'
+            throughput_data = psf_sub_image.hdu_list[extension_name].data
+            throughput_seps = throughput_data[0, :, 0]
+            throughput_values = throughput_data[1:][kl_mode_idx, :, 0]
+            this_thrp = np.interp(meas_sep_pix, throughput_seps, throughput_values)
+            if normalized:
+                nearest_sep = np.clip(meas_sep_pix, throughput_seps[0], throughput_seps[-1])
+                if not np.isclose(meas_sep_pix, nearest_sep):
+                    warnings.warn(f'Companion at {meas_sep_pix:.2f} pixels is outside the measured '
+                                  f'TOT_THRU range. Using the endpoint at {nearest_sep:.2f} pixels. '
+                                  'Include the companion separation in kt_seps when measuring throughput.',
+                                  UserWarning, stacklevel=2)
+                if not np.isfinite(this_thrp) or this_thrp <= 0:
+                    raise ValueError('Total throughput must be finite and positive for companion photometry.')
+                companion_host_ratio = psf_sub_counts / (this_thrp*unocculted_counts)
+            else:
+                companion_host_ratio = (comp_peakflux / this_thrp) / host_planet_loc_peakflux
         elif thrp_corr == "KLIP-FM":
             # KLIP-FM PSF forward moeling
             # Pro: PSF fit exactly for planet, exact for RDI
@@ -212,10 +273,11 @@ def measure_companions(
             host_star_apmag = apmag_data[0].ext_hdr['APP_MAG']
             companion_mag = host_star_apmag - 2.5 * np.log10(companion_host_ratio)
         else:
-            if fluxcal_factor is None:
-                raise ValueError("Provide fluxcal_factor or set host_star_in_calspec=True.")
-            zero_point = fluxcal_factor.ext_hdr.get('ZP')
-            companion_mag = -2.5 * np.log10(psf_sub_counts) + zero_point
+            if normalized:
+                magnitude_counts = companion_host_ratio * unocculted_counts
+            else:
+                magnitude_counts = psf_sub_counts
+            companion_mag = -2.5 * np.log10(magnitude_counts) + zero_point
 
         # Append the results for this companion.
         results.append((
@@ -393,6 +455,8 @@ def forward_model_psf(
         ct_value (float): Core throughput value extracted from the subtraction.
         klip_image (corgidrp.data.Image): Final PSF-subtracted image after forward modeling.
     """
+    if ct_calibration.is_unocculted_normalized:
+        raise NotImplementedError('Forward-model fitting is not implemented for UNOCCTOT; use L4 total throughput.')
     amp = np.nanmax(scaled_star_psf.data)
 
     if plot_results == True:
@@ -514,10 +578,14 @@ def extract_single_frame(image, frame_index=0):
     else:
         err_frame = None
     dq_frame = image.dq[frame_index, :, :] if image.dq is not None else None
-    new_image = Image(data_frame, pri_hdr=image.pri_hdr, ext_hdr=image.ext_hdr, err=err_frame, dq=dq_frame)
+    new_image = Image(data_frame.copy(), pri_hdr=image.pri_hdr.copy(), ext_hdr=image.ext_hdr.copy(),
+                      err=None if err_frame is None else err_frame.copy(),
+                      dq=None if dq_frame is None else dq_frame.copy())
     # Preserve specific header units if present.
     if hasattr(image, 'hdu_list'):
-        new_image.hdu_list = {key: image.hdu_list[key] for key in image.hdu_list if key in ['KL_THRU', 'CT_THRU']}
+        for hdu in image.hdu_list:
+            if hdu.name in ('KL_THRU', 'TOT_THRU', 'CT_THRU'):
+                new_image.add_extension_hdu(hdu.name, hdu.data.copy(), hdu.header.copy())
     return new_image
 
 

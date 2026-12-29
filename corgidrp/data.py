@@ -463,9 +463,10 @@ class Image():
                 else:
                     #After the data, err and dqs are popped out, the rest of the hdulist is stored in hdu_list
                     this_hdu_list = [hdu.copy() for hdu in hdulist]
-                # Upcast float data in extra HDUs to float64 for processing precision
+                # Upcast processing arrays; DM voltage provenance remains lossless.
                 for hdu in this_hdu_list:
-                    if hdu.data is not None and np.issubdtype(hdu.data.dtype, np.floating):
+                    if (hdu.data is not None and hdu.name not in ("SIMDM1", "SIMDM2")
+                            and np.issubdtype(hdu.data.dtype, np.floating)):
                         hdu.data = hdu.data.astype(np.float64)
                 self.hdu_list = fits.HDUList(this_hdu_list)
                 
@@ -648,9 +649,10 @@ class Image():
         # Cast data in additional HDUs to the configured dtype before appending, excluding binary tables etc.
         for hdu in self.hdu_list:
             if hdu.data is not None and type(hdu.data) == np.ndarray:
+                # Keep actuator voltages at input precision for reproducible optics.
                 if hdu.name == "SPEC_DQ":
                     hdu.data = hdu.data.astype(corgidrp.dq_dtype, copy=False)
-                else:
+                elif hdu.name not in ("SIMDM1", "SIMDM2"):
                     hdu.data = hdu.data.astype(corgidrp.image_dtype, copy=False)
             hdulist.append(hdu)
 
@@ -2927,7 +2929,24 @@ class CoreThroughputCalibration(Image):
         with the elements of the core throughput calibration file.
       hdu_list (astropy.io.fits.HDUList): an astropy HDUList object that
         contains the elements of the core throughput calibration file.
+
+    Attributes:
+        APERTURE_KEYWORDS (dict): Maps aper_phot arguments to PSFCUBE and TOT_THRU keywords.
+        is_unocculted_normalized (bool): Whether CTNORM identifies the new PSF definition.
+        unocculted_gaussian_flux (float): Gaussian flux of the unit-total-flux reference.
     """
+
+    APERTURE_KEYWORDS = {
+        'encircled_radius': 'APRAD',
+        'frac_enc_energy': 'APFRAC',
+        'method': 'APMETH',
+        'subpixels': 'APSUBPIX',
+        'background_sub': 'APBGSUB',
+        'r_in': 'APBGIN',
+        'r_out': 'APBGOUT',
+        'centering_method': 'APCENT',
+        'centroid_roi_radius': 'APROI',
+    }
 
     ###################
     ### Constructor ###
@@ -3013,7 +3032,8 @@ class CoreThroughputCalibration(Image):
             ext_hdr['EXTNAME'] = 'PSFCUBE'
             ext_hdr['BUNIT'] = 'photoelectron/s'
             ext_hdr['COMMENT'] = ('Set of PSFs derived from a core throughput '
-                'observing sequence. PSFs are not normalized. They are the '
+                'observing sequence. See BUNIT and CTNORM, when present, for units and normalization. '
+                'They are the '
                 'images of the off-axis source. The data cube is centered '
                 'around each PSF location')
             self.ext_hdr = ext_hdr
@@ -3073,6 +3093,85 @@ class CoreThroughputCalibration(Image):
     ### Methods ###
     ###############
 
+    @property
+    def is_unocculted_normalized(self):
+        """bool: Whether PSFs retain throughput relative to unit unocculted flux."""
+        normalization = self.ext_hdr.get('CTNORM', '')
+        if normalization == '' and any(keyword in self.ext_hdr for keyword in
+                                       ('UNOCGFLX', 'UNOCFWHM', 'UNOCMETH', 'UNOCAPFL')):
+            raise ValueError('Unocculted reference metadata requires CTNORM=UNOCCTOT.')
+        if normalization not in ('', 'UNOCCTOT'):
+            raise ValueError(f'Unsupported core throughput normalization: {normalization}')
+        return normalization == 'UNOCCTOT'
+
+    @property
+    def unocculted_gaussian_flux(self):
+        """float: Gaussian flux of the unit-total-flux unocculted reference."""
+        if not self.is_unocculted_normalized:
+            raise ValueError('An UNOCCTOT calibration is required for total throughput.')
+        try:
+            flux = float(self.ext_hdr.get('UNOCGFLX', np.nan))
+        except (TypeError, ValueError) as error:
+            raise ValueError('UNOCGFLX must be finite and positive.') from error
+        if not np.isfinite(flux) or flux <= 0:
+            raise ValueError('UNOCGFLX must be finite and positive.')
+        return float(flux)
+
+    @classmethod
+    def aperture_parameters(cls, header):
+        """Read the stellar aperture used for a throughput measurement.
+
+        Args:
+            header (astropy.io.fits.Header): PSFCUBE or L4 TOT_THRU header.
+
+        Returns:
+            dict or None: Arguments for aper_phot, or None for Gaussian photometry.
+        """
+        method = header.get('UNOCMETH', 'GAUSSIAN')
+        if method == 'GAUSSIAN':
+            if 'UNOCAPFL' in header or any(key in header for key in cls.APERTURE_KEYWORDS.values()):
+                raise ValueError('Stellar aperture metadata requires UNOCMETH=APERTURE.')
+            return None
+        if method != 'APERTURE':
+            raise ValueError(f'Unknown unocculted photometry method {method!r}.')
+
+        flux = header.get('UNOCAPFL')
+        if isinstance(flux, bool) or not isinstance(flux, (float, int)) or not np.isfinite(flux) or flux <= 0:
+            raise ValueError('UNOCAPFL must be finite and positive.')
+        try:
+            kwargs = {name: header[key] for name, key in cls.APERTURE_KEYWORDS.items()}
+        except KeyError as error:
+            raise ValueError(f'Incomplete stellar aperture metadata, missing {error}.') from error
+        cls.validate_aperture_parameters(kwargs)
+        return kwargs
+
+    @classmethod
+    def validate_aperture_parameters(cls, settings):
+        """Validate stellar aperture settings for core and total throughput.
+
+        Args:
+            settings (dict): Stellar aperture settings for aper_phot.
+        """
+        unknown = settings.keys() - cls.APERTURE_KEYWORDS.keys()
+        if unknown:
+            raise ValueError(f'Unsupported stellar aperture settings: {sorted(unknown)}.')
+        missing = cls.APERTURE_KEYWORDS.keys() - settings.keys()
+        if missing:
+            raise ValueError(f'Missing stellar aperture settings: {sorted(missing)}.')
+        if settings['centering_method'] != 'xy':
+            raise ValueError("Matched stellar apertures require APCENT='xy'.")
+        if not isinstance(settings['background_sub'], bool) or settings['method'] not in ('subpixel', 'center', 'exact'):
+            raise ValueError('Invalid stellar aperture method or background setting.')
+        for name in ('encircled_radius', 'frac_enc_energy', 'subpixels', 'centroid_roi_radius', 'r_in', 'r_out'):
+            value = settings[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value <= 0:
+                raise ValueError(f'{cls.APERTURE_KEYWORDS[name]} must be finite and positive.')
+        if (settings['frac_enc_energy'] > 1 or not isinstance(settings['subpixels'], int)
+                or not isinstance(settings['centroid_roi_radius'], int)):
+            raise ValueError('Invalid stellar aperture fraction or sampling.')
+        if settings['background_sub'] and not settings['encircled_radius'] <= settings['r_in'] < settings['r_out']:
+            raise ValueError('The stellar sky annulus must lie outside the aperture.')
+
     def GetCTFPMPosition(self,
         corDataset,
         fpamfsamcal):
@@ -3095,6 +3194,11 @@ class CoreThroughputCalibration(Image):
         Returns:
             Returns the FPM's center during a Core throughput observing sequence.
         """
+        if self.is_unocculted_normalized:
+            # Simulation coordinates are registered to the explicitly stored
+            # model center, independently of science placement or PAM encoders.
+            center = np.array([self.ext_hdr['CTCENX'], self.ext_hdr['CTCENY']])
+            return center, center.copy()
         # Read FPM location during the coronagraphic observations
         cor_fpm_center = np.array([corDataset[0].ext_hdr['STARLOCX'],
             corDataset[0].ext_hdr['STARLOCY']])
@@ -3159,6 +3263,8 @@ class CoreThroughputCalibration(Image):
           Returns interpolated value of the CT, first, and positions for valid
             locations as a numpy ndarray.
         """
+        if self.is_unocculted_normalized:
+            raise ValueError('UNOCCTOT PSFs cannot be used as legacy scalar core throughput corrections.')
         if isinstance(x_cor, np.ndarray) is False:
             if isinstance(x_cor, int) or isinstance(x_cor, float):
                 x_cor = np.array([x_cor])
@@ -3275,12 +3381,13 @@ class CoreThroughputCalibration(Image):
         y_cor,
         corDataset,
         fpamfsamcal,
-        method='nearest-polar'):
+        method=None):
         """ Get a PSF at a given (x,y) location on HLC in a coronagraphic
         observation given a CT calibration file and the PAM transformation from
         encoder values to EXCAM pixels.
 
-        First implementation: nearest PSF in a polar sense. See below.
+        Simulated PSFs use the nearest EXCAM position, as in injection.
+        Legacy calibrations use the nearest radial and angular bins.
 
         # TODO: Implement an interpolation method that takes into account other
         # PSF than the nearest one. Comply with any required precision from the
@@ -3297,8 +3404,8 @@ class CoreThroughputCalibration(Image):
               coronagraphic observations.
           fpamfsamcal (corgidrp.data.FpamFsamCal): an instance of the
               FpamFsamCal class. That is, a FpamFsamCal calibration file.
-          method (str): Interpolation method that will be used:
-              'polar-nearest': Given an (x,y) position wrt FPM's center, the
+          method (str, optional): 'nearest' for Cartesian distance, or
+              'nearest-polar' for radial and angular bins. In the latter case the
               associated PSF is the one in the CT calibration dataset whose
               radial distance to the FPM's center is the closest to
               sqrt(x**2+y**2). If there is more than one CT PSF at the same
@@ -3371,6 +3478,14 @@ class CoreThroughputCalibration(Image):
         x_cor = x_cor[r_good]
         y_cor = y_cor[r_good]
         r_cor = np.sqrt(x_cor**2 + y_cor**2)
+
+        if method is None:
+            method = 'nearest' if self.is_unocculted_normalized else 'nearest-polar'
+        if method.lower() == 'nearest':
+            # Several partially occulted cores can land in the same radial
+            # and angular bin. Keep them distinct at subpixel resolution.
+            indices = [np.argmin(np.hypot(x_grid - x, y_grid - y)) for x, y in zip(x_cor, y_cor)]
+            return self.data[indices], x_cor, y_cor
 
         psf_interp_list = []
         x_interp_list = []

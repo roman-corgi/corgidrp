@@ -1,8 +1,10 @@
-from corgidrp.mocks import create_psfsub_dataset,create_ct_cal, gaussian_array
+from corgidrp.mocks import create_psfsub_dataset,create_ct_cal, gaussian_array, make_mock_fluxcal_factor
 from corgidrp.klip_fm import meas_klip_thrupt, get_closest_psf, inject_psf, measure_noise
-from corgidrp.l3_to_l4 import do_psf_subtraction
+from corgidrp import klip_fm
+from corgidrp.corethroughput import normalize_ct_calibration
+from corgidrp.l3_to_l4 import do_psf_subtraction, update_to_l4
 from corgidrp.astrom import centroid, seppa2xy, create_circular_mask
-from corgidrp.data import Image
+from corgidrp.data import Image, CoreThroughputCalibration
 from astropy.io import fits
 from scipy.ndimage import shift, rotate
 from pyklip.fakes import gaussfit2d
@@ -12,6 +14,8 @@ import pytest
 import numpy as np
 import os
 import itertools
+from pathlib import Path
+from unittest.mock import Mock
 ## Helper functions/quantities
 
 lam = 573.8e-9 #m
@@ -1226,6 +1230,164 @@ def test_measure_noise_nsigma_and_correction():
     noise_arr_fwhm = measure_noise(frame, seps, fwhm, nsigma=5, fwhm=fwhm_arr,
                                    small_sample_correction=True)
     assert noise_arr_fwhm == pytest.approx(noise_scalar_fwhm)
+
+
+@pytest.fixture
+def normalized_calibration():
+    """Simulate PSFs with 30% transmission at nine positions around the mask."""
+    calibration = create_ct_cal(60., cenx=512., ceny=512., nx=3, ny=3, psfsize=51)
+    psf = gaussian_array((51, 51), sigma=1.2, amp=10.)
+    calibration.data[:] = .3*psf
+    calibration.ct_excam[0] = 512. + np.array([8, 0, -8, 0, 20, 0, -20, 0, 15])
+    calibration.ct_excam[1] = 512. + np.array([0, 8, 0, -8, 0, 20, 0, -20, 0])
+    reference = Image(psf, pri_hdr=calibration.pri_hdr.copy(), ext_hdr=calibration.ext_hdr.copy())
+    result = normalize_ct_calibration(calibration, reference, phot_kwargs={'background_sub': False})
+    result.ext_hdr.update(CTCOORD='PIXEL0', CTCENX=512., CTCENY=512., CTMODE='B1_NFOV')
+    return result
+
+
+def test_normalized_psf_injection(normalized_calibration):
+    """Select a PSF relative to the simulated mask and preserve its transmission."""
+    calibration = normalized_calibration
+    calibration.data[1] *= 2  # The PSF 8 pixels north of the mask transmits 60%.
+    assert get_closest_psf(calibration, 11., 14., 0., 8.) == pytest.approx(calibration.data[1])
+    with pytest.raises(ValueError, match='radial coverage'):
+        get_closest_psf(calibration, 25., 25., 100., 0.)
+    science, _ = create_psfsub_dataset(1, 1, [0., 0.], data_shape=(101, 101))
+    image = science[0]
+    image.data[:] = 0
+    injected, model, _ = inject_psf(image, calibration, None, 8., 0., relative_scaling=7.)
+    assert model.sum() == pytest.approx(7.*.6)
+    assert injected.data.sum() == pytest.approx(model.sum(), rel=1e-4)
+    assert not image.data.any()
+
+
+def test_partial_occultation_preserves_subpixel_samples(normalized_calibration):
+    """Resolve several CT centroids in one detector pixel at the inner edge."""
+    calibration = normalized_calibration
+    calibration.ct_excam[0, :3] = 512. + np.array([6.908, 7.031, 7.182])
+    calibration.ct_excam[1, :3] = 512.
+    calibration.data[:3] *= np.array([.5, 1., 1.5])[:, None, None]
+    for index, radius in enumerate((6.92, 7., 7.18)):
+        psfs, _, _ = calibration.GetPSF(radius, 0., None, None)
+        injected = get_closest_psf(calibration, 512., 512., radius, 0.)
+        np.testing.assert_array_equal(psfs[0], calibration.data[index])
+        np.testing.assert_array_equal(psfs[0], injected)
+
+
+def test_default_total_throughput(normalized_calibration, tmp_path, monkeypatch):
+    """Recover the median throughput of five test PSFs at each of two separations."""
+    science_center = np.array([30.4994, 29.9532])
+    reference_center = np.array([30.3844, 29.9789])
+    science, reference = create_psfsub_dataset(3, 20, [0.]*23, data_shape=(61, 61),
+        centerxy=science_center, fwhm_pix=2.8, st_amp=100., noise_amp=1e-4, pl_contrast=0.)
+    for frame in reference:
+        frame.data[:] = shift(frame.data, (reference_center-science_center)[::-1], order=3)
+        frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY'] = reference_center
+
+    injections = Mock(wraps=inject_psf)
+    monkeypatch.setattr(klip_fm, 'inject_psf', injections)
+    with pytest.warns(UserWarning, match='IWA/OWA changed.*calibration coverage'):
+        result = do_psf_subtraction(science, normalized_calibration, reference_star_dataset=reference,
+                                    outdir=str(tmp_path), num_processes=1)
+
+    throughput = result[0].hdu_list['TOT_THRU'].data
+    assert throughput.shape == (5, 2, 2)
+    separations = throughput[0, :, 0]
+    assert separations[0] == 8.
+    assert separations[-1] < 20.
+    # For each KL mode, inject all five position angles at one separation
+    # in every exposure before moving to the next separation.
+    radii = [call.args[3] for call in injections.call_args_list]
+    np.testing.assert_array_equal(radii, np.tile(np.repeat(separations, 5*len(science)), 4))
+    np.testing.assert_allclose(throughput[1:, :, 0], .3, atol=.02)
+    assert np.all((throughput[1:, :, 1] > 2.) & (throughput[1:, :, 1] < 3.5))
+    assert 'TOT_THRU' not in science[0].hdu_list
+
+
+def test_total_throughput_across_rolls(normalized_calibration, tmp_path, monkeypatch):
+    """Measure the recovered flux across two rolls relative to the reference aperture."""
+    original_reduction = klip_fm.klip_dataset
+    recovery_fraction = .4
+    aperture_fraction = .8
+
+    def attenuated_reduction(dataset, **kwargs):
+        """Keep 40% of the signal after RDI.
+
+        Args:
+            dataset (PyKLIPDataset): Injected images.
+            kwargs (dict): KLIP settings.
+        """
+        original_reduction(dataset, **kwargs)
+        output = Path(kwargs['outputdir']) / f"{kwargs['fileprefix']}-KLmodes-all.fits"
+        with fits.open(output, mode='update') as hdus:
+            hdus[0].data *= recovery_fraction
+
+    monkeypatch.setattr(klip_fm, 'klip_dataset', attenuated_reduction)
+    # With rolls 90 degrees apart, each source samples one PSF on each axis.
+    # Halve the y-axis PSFs to 15% transmission and leave the x-axis PSFs at 30%.
+    normalized_calibration.data[[1, 3, 5, 7]] *= .5
+    normalized_calibration.ext_hdr['UNOCAPFL'] = aperture_fraction
+    science, reference = create_psfsub_dataset(2, 2, [0., 90., 0., 0.], fwhm_pix=2.8,
+        st_amp=100., noise_amp=1e-4, pl_contrast=0., data_shape=(101, 101))
+    for frame in science:
+        frame.pri_hdr['PA_APER'] -= 45.  # Derotation uses the calibrated NORTHANG.
+    result = do_psf_subtraction(science, normalized_calibration, reference_star_dataset=reference,
+                                outdir=str(tmp_path), kt_seps=np.array([10., 20.]),
+                                measure_1d_core_thrupt=False, kt_pas=np.array([0.]), kt_snr=1000.,
+                                numbasis=[1], num_processes=1, mode='RDI')
+    assert [hdu.name for hdu in result[0].hdu_list] == ['TOT_THRU']
+    # Per unit of unocculted flux, the two rolls transmit 0.225 on average.
+    # We recover 0.09 and divide by the 0.80 enclosed by the reference aperture.
+    recovered_flux = np.mean([.15, .30]) * recovery_fraction
+    expected = recovered_flux / aperture_fraction
+    np.testing.assert_allclose(result[0].hdu_list['TOT_THRU'].data[1, :, 0], expected, rtol=.08)
+
+
+def test_reject_mismatched_optical_configuration(normalized_calibration):
+    """Reject an explicit calibration from another band before doing PSF subtraction."""
+    science, reference = create_psfsub_dataset(1, 1, [0., 0.], data_shape=(51, 51))
+    science[0].ext_hdr['CFAMNAME'] = '4F'
+    with pytest.raises(ValueError, match='CFAMNAME'):
+        do_psf_subtraction(science, normalized_calibration, reference_star_dataset=reference)
+
+
+@pytest.mark.parametrize('mode', ['b1_nfov', 'b1_wfov', 'b4_wfov'])
+def test_packaged_default_injection_recovery(mode, tmp_path):
+    """Exercise automatic separations and recovery with each real imaging PSF cube."""
+    path = Path(klip_fm.__file__).parent/'data/default_calibs'/f'corethroughput_unocc_{mode}.fits'
+    calibration = CoreThroughputCalibration(str(path))
+    science, reference = create_psfsub_dataset(1, 1, [0., 0.], fwhm_pix=3.,
+                           st_amp=100., noise_amp=1e-4, pl_contrast=0., data_shape=(201, 201))
+    for frame in list(science)+list(reference):
+        for keyword in ('CFAMNAME', 'FPAMNAME', 'SPAMNAME', 'LSAMNAME', 'FSAMNAME'):
+            frame.ext_hdr[keyword] = calibration.ext_hdr[keyword]
+    result = do_psf_subtraction(science, calibration, reference_star_dataset=reference,
+                                outdir=str(tmp_path), kt_snr=1000., num_processes=1,
+                                numbasis=[1], mode='RDI')
+    throughput = result[0].hdu_list['TOT_THRU'].data
+    assert throughput.shape[1] >= 2
+    assert np.all(np.isfinite(throughput))
+    assert np.all(throughput[1] > 0)
+    # Verify the on-disk L4 layout, including the inactive core correction.
+    l4 = update_to_l4(result, calibration, make_mock_fluxcal_factor(1.))
+    l4[0].save(str(tmp_path), filename='l4.fits')
+    with fits.open(tmp_path/'l4.fits') as hdus:
+        hdus.verify('exception')
+        assert len(hdus) == 6
+        assert hdus[1].header['DATALVL'] == 'L4'
+        assert [hdu.name for hdu in hdus[2:]] == ['ERR', 'DQ', 'TOT_THRU', 'CT_THRU']
+        assert hdus[4].header['THRUTYPE'] == 'TOTAL'
+        assert hdus[4].header['CTNORM'] == 'UNOCCTOT'
+        for key in ('UNOCGFLX', 'UNOCMETH', 'UNOCAPFL', *calibration.APERTURE_KEYWORDS.values()):
+            assert hdus[4].header[key] == calibration.ext_hdr[key]
+        assert 'Stellar aperture' in str(hdus[4].header['HISTORY'])
+        assert hdus[4].header['CTCALFN'] == calibration.filename
+        assert hdus[4].data == pytest.approx(throughput)
+        assert hdus[5].data.dtype == hdus[4].data.dtype
+        assert hdus[5].data.shape == (2, throughput.shape[1])
+        np.testing.assert_array_equal(hdus[5].data[0], hdus[4].data[0, :, 0])
+        assert np.isnan(hdus[5].data[1]).all()
 
 
 if __name__ == '__main__':

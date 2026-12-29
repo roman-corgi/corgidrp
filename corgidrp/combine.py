@@ -155,7 +155,9 @@ def combine_subexposures(input_dataset, num_frames_per_group=None, collapse="mea
     new_dataset = data.Dataset(new_dataset)
     drpnfile = new_dataset[0].ext_hdr['DRPNFILE']
     # Here we change header keywords only for the combined non-coronagraphic imaging datasets
-    if (input_dataset[0].ext_hdr['DPAMNAME'] == 'IMAGING' and input_dataset[0].ext_hdr['LSAMNAME'] == 'OPEN') and input_dataset[0].ext_hdr['DATALVL'] == 'L3':
+    first = input_dataset[0]
+    if (first.ext_hdr['DATALVL'] == 'L3' and first.ext_hdr['DPAMNAME'] == 'IMAGING'
+            and (first.ext_hdr['LSAMNAME'] == 'OPEN' or first.pri_hdr.get('VISTYPE') == 'CGIVST_CAL_TGTREF_PHOT')):
         # average/delete header keywords as L4 involves combination of multiple frames
         pri_hdr_comb, ext_hdr_comb, _, _ = corgidrp.check.merge_headers(input_dataset, 
         last_frame_keywords=['VISITID', 'MJDEND', 'SCTEND'],
@@ -389,15 +391,19 @@ def derotate_arr(data_arr,northang_deg, xcen,ycen,new_center=None,astr_hdr=None,
 
 
 def prop_err_dq(sci_dataset,ref_dataset,mode,dq_thresh=1,new_center=None):
-    """Applies logic to propagate the dq arrays and error arrays 
-    in a dataset through PSF subtraction.
+    """Propagate DQ and error arrays into PSF-subtraction output coordinates.
+
+    Only derived DQ/error arrays are transformed. Input pixels and ``STARLOCX/Y``
+    remain unchanged for later injections; the caller should handle science alignment
+    and update the processed output headers.
 
     Args:
         sci_dataset (corgidrp.data.Dataset): The input science dataset.
         ref_dataset (corgidrp.data.Dataset): The input reference dataset (or None if ADI only).
         mode (str): The PSF subtraction mode, e.g. "ADI", "RDI", "ADI+RDI".
         dq_thresh (int): Minimum dq flag value to be considered a bad pixel. Defaults to 1.
-        new_center (tuple): New center (xy) to align all frames. Defaults to pixel closest to array center.
+        new_center (tuple, optional): Target center (x, y) for the derived DQ
+            and error arrays. Defaults to the pixel closest to the array center.
 
     Returns:
         tuple of np.array: the dq array and err array which should apply to the PSF subtraction output dataset.
@@ -416,7 +422,6 @@ def prop_err_dq(sci_dataset,ref_dataset,mode,dq_thresh=1,new_center=None):
     aligned_sci_err_arr = []
     for i,frame in enumerate(sci_dataset):
         xcen, ycen = frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY']
-        frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY'] = new_center
         
         aligned_sci_dq = derotate_arr(sci_input_dqs[i],0, xcen,ycen,
                                       new_center=new_center,is_dq=True)
@@ -437,8 +442,6 @@ def prop_err_dq(sci_dataset,ref_dataset,mode,dq_thresh=1,new_center=None):
         aligned_ref_err_arr = []
         for i,frame in enumerate(ref_dataset):
             xcen, ycen = frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY']
-
-            frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY'] = new_center
             
             aligned_ref_dq = derotate_arr(ref_input_dqs[i],0, xcen,ycen,
                                         new_center=new_center,is_dq=True)
@@ -465,7 +468,9 @@ def prop_err_dq(sci_dataset,ref_dataset,mode,dq_thresh=1,new_center=None):
     derotated_err_arr = []
     for i,frame in enumerate(sci_dataset):
         northang_deg = frame.ext_hdr['NORTHANG']
-        xcen, ycen = frame.ext_hdr['STARLOCX'], frame.ext_hdr['STARLOCY']
+        # These arrays were already registered above, independently of the
+        # native science pixels and their unchanged STARLOC headers.
+        xcen, ycen = new_center
         
         derotated_dq = derotate_arr(aligned_sci_dq_arr[i],northang_deg, xcen,ycen,is_dq=True)
         derotated_err = derotate_arr(aligned_sci_err_arr[i],northang_deg, xcen,ycen)

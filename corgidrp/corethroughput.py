@@ -3,9 +3,10 @@ import numpy as np
 from scipy.ndimage import shift as ndi_shift
 from astropy.time import Time
 from astropy.io import fits, ascii
+from photutils.psf import fit_2dgaussian
 
 import corgidrp
-from corgidrp import astrom, data
+from corgidrp import astrom, data, fluxcal
 
 here = os.path.abspath(os.path.dirname(__file__))
 
@@ -576,6 +577,85 @@ def generate_ct_cal(
 
     return ct_cal
 
+def normalize_ct_calibration(ct_cal, unocculted_reference, phot_kwargs=None):
+    """Normalize simulated PSFs to the total flux of an unocculted reference.
+
+    The reference must use the same flux units and optical configuration as the
+    off-axis simulations, with only the focal-plane mask removed. PSF stamps
+    are scaled together, never individually renormalized after cropping.
+
+    Args:
+        ct_cal (corgidrp.data.CoreThroughputCalibration): Unnormalized PSF cube.
+        unocculted_reference (corgidrp.data.Image): Noiseless reference image.
+        phot_kwargs (dict, optional): Overrides for the matched stellar aperture.
+            The common total-flux scale of the stored arrays is unchanged.
+
+    Returns:
+        corgidrp.data.CoreThroughputCalibration: Independent normalized product
+        with a unit-total UNOCPSF and its measured reference fluxes.
+
+    Raises:
+        ValueError: Inputs have invalid flux or are already normalized.
+    """
+    if ct_cal.is_unocculted_normalized:
+        raise ValueError('The calibration is already unocculted normalized.')
+    reference = np.asarray(unocculted_reference.data, dtype=float)
+    if reference.ndim != 2 or not np.all(np.isfinite(reference)) or np.any(reference < 0):
+        raise ValueError('The unocculted reference must be a finite, nonnegative 2-D PSF.')
+    total_flux = reference.sum()
+    if total_flux <= 0 or not np.isfinite(total_flux):
+        raise ValueError('The unocculted reference must have positive total flux.')
+    if not np.all(np.isfinite(ct_cal.data)) or np.any(ct_cal.data < 0):
+        raise ValueError('Simulated off-axis PSFs must be finite and nonnegative.')
+    if ct_cal.ext_hdr.get('BUNIT') != unocculted_reference.ext_hdr.get('BUNIT'):
+        raise ValueError('Off-axis PSFs and the reference must have matching BUNIT values.')
+    normalized_reference = reference / total_flux
+    peak_y, peak_x = np.unravel_index(np.argmax(reference), reference.shape)
+    fit_shape = tuple(size if size % 2 else size - 1 for size in reference.shape)
+    fit = fit_2dgaussian(normalized_reference, xypos=(peak_x, peak_y),
+                         fit_shape=fit_shape, fwhm=3., fix_fwhm=False)
+    gaussian_flux = float(fit.results['flux_fit'][0])
+    fwhm = float(fit.results['fwhm_fit'][0])
+    if not np.isfinite(gaussian_flux) or gaussian_flux <= 0 or not np.isfinite(fwhm) or fwhm <= 0:
+        raise ValueError('The unocculted reference Gaussian fit failed.')
+    result = ct_cal.copy()
+    result.data = np.asarray(result.data, dtype=float) / total_flux
+    result.err = result.err / total_flux
+    # CTEXCAM's scalar is now diagnostic integrated stamp throughput, not the
+    # historical half-peak core / open-pupil aperture measurement.
+    result.ct_excam[2] = result.data.sum(axis=(1, 2))
+    # FITS HDU deepcopy does not retain aliases to calibration convenience
+    # attributes. Explicitly reconnect modified values before serialization.
+    result.hdu_list['CTEXCAM'].data = result.ct_excam
+    result.ct_excam_hdr = result.hdu_list['CTEXCAM'].header
+    result.ext_hdr['CTNORM'] = ('UNOCCTOT', 'PSFs divided by unocculted total flux')
+    result.ext_hdr['UNOCGFLX'] = (gaussian_flux, 'Gaussian flux of unit-total reference')
+    result.ext_hdr['UNOCFWHM'] = (fwhm, 'Reference Gaussian FWHM in EXCAM pixels')
+    # The spectroscopy extraction aperture is defined separately.
+    if result.ext_hdr.get('SPAMNAME') not in ('SPEC', 'SPECROT'):
+        aperture = fluxcal.get_aper_phot_kwargs(result.ext_hdr['CFAMNAME'], phot_kwargs)
+        result.validate_aperture_parameters(aperture)
+        for name, key in result.APERTURE_KEYWORDS.items():
+            result.ext_hdr[key] = aperture[name]
+        result.ext_hdr.add_history('Stellar aperture in pixels, ' + ', '.join(
+            f'{key}={result.ext_hdr[key]}' for key in result.APERTURE_KEYWORDS.values()))
+        aperture_flux = fluxcal.measure_unocculted_flux(unocculted_reference, aperture) / total_flux
+        result.ext_hdr['UNOCMETH'] = ('APERTURE', 'Unocculted stellar photometry method')
+        result.ext_hdr['UNOCAPFL'] = (aperture_flux, 'Aperture flux of unit-total reference')
+    result.ext_hdr['BUNIT'] = 'dimensionless'
+    result.err_hdr['BUNIT'] = 'dimensionless'
+    result.ext_hdr['HISTORY'] = 'Normalized all PSFs by the same unocculted total flux.'
+    result.ct_excam_hdr['CTNORM'] = 'UNOCCTOT'
+    result.ct_excam_hdr['UNITS'] = 'PSF location: EXCAM pixels. Integrated stamp throughput: dimensionless.'
+    result.ct_excam_hdr['COMMENT'] = 'Scalar throughput is the sum of the normalized PSF stamp.'
+    reference_header = unocculted_reference.ext_hdr.copy()
+    reference_header['BUNIT'] = 'dimensionless'
+    reference_header['CTNORM'] = 'UNOCCTOT'
+    reference_header['DATALVL'] = 'CAL'
+    result.add_extension_hdu('UNOCPSF', normalized_reference, header=reference_header)
+    return result
+
+
 def get_1d_ct(ct_cal,frame,seps,
               method='nearest'):
     """Fetches core throughput values at specific separations from the mask center.
@@ -596,6 +676,8 @@ def get_1d_ct(ct_cal,frame,seps,
         np.array: Array of shape (2,len(seps)), where the first row is the list of separations 
             sampled, and the second row is the ct value for each separation.
     """
+    if ct_cal.is_unocculted_normalized:
+        raise ValueError('UNOCCTOT PSFs require total-throughput injection recovery, not get_1d_ct().')
     x, y, ct = ct_cal.ct_excam
 
     # Get location of mask center in CT coordinates

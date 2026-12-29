@@ -7,6 +7,74 @@ CoreThroughputCalibration Data Product
 
 Filenames follow the convention ``cgi_<visitid>_<timestamp>_ctp_cal.fits``.
 
+Simulated PSFs
+--------------
+
+- The packaged ``corethroughput_unocc_<mode>.fits`` files cover B1 NFOV,
+  B1 WFOV, B4 WFOV, B3 SPEC and B3 SPECROT. The B3 PSFs are slitless
+  and undispersed.
+- With ``CTNORM = 'UNOCCTOT'``, the generator divides every PSF by the total
+  flux of the same reference star simulated without the focal plane mask.
+- ``CTEXCAM`` gives each PSF's measured EXCAM position and integrated stamp
+  flux. Only legacy files without ``CTNORM`` use the open-pupil correction.
+
+.. _imaging-throughput-equations:
+
+Imaging throughput and contrast
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use the same aperture and sky annulus for the simulated reference and
+the :ref:`observed host <l4-noncoron-label>`. Correct the host count rate
+for neutral-density transmission when applicable.
+
+.. math::
+
+   T_{\mathrm{total}} =
+   \frac{F_{\mathrm{recovered}}^{\mathrm{Gaussian}}}
+        {s\,F_{\mathrm{unocc,sim}}^{\mathrm{aperture}}},
+   \qquad
+   \mathrm{Contrast} =
+   \frac{F_{\mathrm{companion}}^{\mathrm{Gaussian}}}
+        {T_{\mathrm{total}}\,F_{\mathrm{host,obs}}^{\mathrm{aperture}}}.
+
+- The injection scale :math:`s` stays fixed across rolls. ``UNOCAPFL`` gives
+  the aperture flux of ``UNOCPSF``.
+- For :ref:`imaging <l4-coronagraphic-label>` and :ref:`Stokes I <l4pol-label>`,
+  L4 ``TOT_THRU`` stores the median throughput at each separation and KL
+  cutoff. It includes optical and KLIP losses, so apply it once.
+
+Simulation metadata
+^^^^^^^^^^^^^^^^^^^
+
+================================  ======================================================================
+PSFCUBE keywords                  Meaning
+================================  ======================================================================
+CTMODE, CTNORM                    Observing mode and PSF normalization
+CTCENX, CTCENY, CTCOORD           Mask center in zero-based EXCAM pixels (``PIXEL0``)
+UNOCGFLX, UNOCFWHM                Reference Gaussian flux and FWHM (pixels)
+UNOCMETH, UNOCAPFL                Stellar photometry method and reference aperture flux
+APRAD, APFRAC                     Aperture radius (12 px in B1, 17.26 px in B4) and encircled fraction
+APMETH, APSUBPIX                  Pixel overlap method and subpixels per axis
+APBGSUB, APBGIN, APBGOUT          Sky subtraction flag and annulus radii (100–150 px by default)
+APCENT, APROI                     Centering method and centroid box half-width (pixels)
+SIMMODEL, SIMSPEC, SIMLAM0        Optical model, spectrum and reference wavelength (µm)
+SIMNRAD, SIMSIZE, SIMREFSZ        Number of radii and image widths before cropping (pixels)
+SIMERR, SIMPOL, SIMOVER, SIMFFT   Optical errors, polarization, oversampling and FFT backend
+SIMDM, SIMDMVER                   DM solution and model version
+DM1FILE, DM2FILE                  Input DM voltage files
+DM1HASH, DM2HASH                  SHA-256 hashes of the DM files
+SIMGEN, SIMHASH                   Generator script and its SHA-256 hash
+================================  ======================================================================
+
+================================  ======================================================================
+Additional HDUs                   Contents
+================================  ======================================================================
+UNOCPSF                           Unocculted reference with unit total flux
+SIMOFFS                           Input source offsets in :math:`\lambda_0/D`
+SIMWAVE                           Wavelengths (µm) and normalized photon weights
+SIMDM1, SIMDM2                    DM actuator voltages (V)
+SIMFPM                            B3 bowtie transmission with ``FPMDX`` in :math:`\lambda_0/D` per pixel
+================================  ======================================================================
 
 FITS HDU Structure
 ------------------
@@ -15,7 +83,7 @@ Image HDU 3D array: (frames,row,col);  f=varies with number of input images, r=v
 ERR HDU array: (1,f,r,c)
 DQ HDU array: (f,r,c)
 CTEXCAM HDU array: (3,f) 
-Below is an example.
+The example below shows a legacy calibration.
 
 +-------+------------------+----------+----------------------+
 | Index | Name             | Datatype | Array Size           |
