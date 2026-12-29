@@ -1,5 +1,6 @@
 # A file that holds the functions that transmogrify l3 data to l4 data 
 import warnings
+from numbers import Integral
 import numpy as np
 import os
 import pyklip.rdi
@@ -11,6 +12,7 @@ from astropy.wcs import WCS
 import corgidrp
 from corgidrp import data
 from corgidrp import check
+from corgidrp.detector import _temporal_groups
 from corgidrp.combine import derotate_arr, prop_err_dq, combine_subexposures
 from corgidrp import star_center
 from corgidrp.klip_fm import meas_klip_thrupt
@@ -50,17 +52,39 @@ def _nanmedian_filter_vectorized(arr, kernelsize):
         return np.nanmedian(flat, axis=-1)
 
 
+def _temporal_median(values, donors, min_donors):
+    """Compute medians over time only at pixels with enough finite donors.
+
+    Args:
+        values (numpy.ndarray): SCI with shape ``(frames, ..., rows, cols)`` or
+            ERR with shape ``(frames, layers, ..., rows, cols)`` for one group.
+        donors (numpy.ndarray): Boolean mask of eligible samples at affected
+            pixels, shaped like SCI with a singleton layer axis for ERR.
+        min_donors (int): Minimum number of finite samples per pixel and layer.
+
+    Returns:
+        numpy.ndarray: Medians with the frame axis removed and NaN where
+        the group has insufficient support.
+    """
+    valid = donors & np.isfinite(values)
+    supported = valid.sum(axis=0) >= min_donors
+    median = np.full(supported.shape, np.nan, dtype=values.dtype)
+    if supported.any():
+        samples = np.where(valid[:, supported], values[:, supported], np.nan)
+        median[supported] = np.nanmedian(samples, axis=0)
+    return median
+
+
 def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_threshold=0.01,
-                       fill_value=0):
+                       fill_value=0, method="spatial", min_donors=5):
     """Interpolate over bad pixels and fill any remaining NaNs.
 
-    Image and error values are interpolated using a local median filter. If the
-    window contains no usable values or if the pixel is not flagged in DQ map, 
-    the remaining NaNs use ``fill_value``.
+    Temporal replacement uses finite, DQ-zero samples at the same detector
+    pixel within a visit and exposure configuration. Run it before distortion
+    correction or registration. Each ERR layer is interpolated separately.
+    Satellite-spot frames, other excluded exposures and pixels with too few
+    donors use the spatial median. Both methods use the original masked data.
 
-    TODO: Add additional options for bad pixel replacement (e.g. 2d interpolation that
-    can handle nans, constant value, etc.)
-    
     Args:
         input_dataset (corgidrp.data.Dataset): input L3 dataset with bad pixels
         kernelsize (int, optional): Size of median filter window in pixels. Defaults to 3.
@@ -72,11 +96,22 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
         fill_value (float, optional): Value used for all NaNs remaining in the
             image and error arrays after interpolation, including pre-existing
             NaNs. Defaults to 0.
+        method (str, optional): Use a local median (``"spatial"``, the default)
+            or try the temporal median first (``"temporal"``).
+        min_donors (int, optional): Minimum valid exposures for a temporal
+            median at each pixel. Defaults to 5.
 
     Returns:
         corgidrp.data.Dataset: A copy with bad image and error values interpolated
             where possible and remaining NaNs filled. The bad pixel map is unchanged.
+
+    Raises:
+        ValueError: If the method is unknown or the temporal donor count is invalid.
     """
+    if method not in ("spatial", "temporal"):
+        raise ValueError("method must be 'spatial' or 'temporal'")
+    if method == "temporal" and (not isinstance(min_donors, Integral) or min_donors < 1):
+        raise ValueError("min_donors must be a positive integer")
 
     dataset = input_dataset.copy()
     im_data = dataset.all_data
@@ -92,16 +127,45 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
     im_replaced = im_data.copy()
     err_replaced = im_err.copy()
 
-    if bp_count > 0:
-        bad_fraction = bp_count / im_dq_bool.size
+    spatial_mask = im_dq_bool
+    temporal_count = 0
+    if method == "temporal" and bp_count:
+        groups, _ = _temporal_groups(dataset)
+        for indices in groups:
+            # A flagged sample needs at least min_donors other exposures.
+            if len(indices) <= min_donors:
+                continue
+
+            # Restrict donors to affected locations and exclude every DQ flag,
+            # even when dq_thresh selects only a subset of flags for repair.
+            affected = im_dq_bool[indices].any(axis=0)
+            if not affected.any():
+                continue
+            science = im_data[indices]
+            donors = affected & (dataset.all_dq[indices] == 0) & np.isfinite(science)
+            image_median = _temporal_median(science, donors, min_donors)
+            error_median = _temporal_median(im_err[indices], donors[:, None], min_donors)
+
+            # Keep the masked originals intact for spatial interpolation.
+            for i in indices:
+                np.copyto(im_replaced[i], image_median, where=im_dq_bool[i])
+                np.copyto(err_replaced[i], error_median, where=im_dq_bool[i])
+
+        temporal_count = np.count_nonzero(im_dq_bool & np.isfinite(im_replaced))
+        spatial_mask = im_dq_bool & (np.isnan(im_replaced) | np.isnan(err_replaced).any(axis=1))
+
+    # Fill only missing values, since SCI and individual ERR layers can have
+    # different numbers of valid donors.
+    if spatial_mask.any():
+        bad_fraction = np.count_nonzero(spatial_mask) / spatial_mask.size
         if bad_fraction >= vectorized_threshold:
             # Vectorized path: fast for high bad-pixel fractions.
             # Applies a full-array sliding-window nanmedian, then copies results
             # only at bad-pixel locations.
             im_filtered = _nanmedian_filter_vectorized(im_data, kernelsize)
             err_filtered = _nanmedian_filter_vectorized(im_err, kernelsize)
-            im_replaced = np.where(im_dq_bool, im_filtered, im_data)
-            err_replaced = np.where(im_dq_bool[:, np.newaxis], err_filtered, im_err)
+            np.copyto(im_replaced, im_filtered, where=spatial_mask & np.isnan(im_replaced))
+            np.copyto(err_replaced, err_filtered, where=spatial_mask[:, None] & np.isnan(err_replaced))
         else:
             # Sparse path: fast for low bad-pixel fractions.
             # Visits only bad-pixel locations; O(n_bad) nanmedian calls instead
@@ -111,7 +175,7 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
             half_k = kernelsize // 2
             with warnings.catch_warnings():
                 warnings.filterwarnings('ignore', category=RuntimeWarning)
-                for idx in np.argwhere(im_dq_bool):
+                for idx in np.argwhere(spatial_mask):
                     row, col = int(idx[-2]), int(idx[-1])
                     r0 = max(0, row - half_k)
                     r1 = min(im_data.shape[-2], row + half_k + 1)
@@ -122,15 +186,15 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
                     mid = tuple(int(x) for x in idx[1:-2])
 
                     data_prefix = (frame_idx,) + mid
-                    im_replaced[data_prefix + (row, col)] = np.nanmedian(
-                        im_data[data_prefix][r0:r1, c0:c1]
-                    )
+                    if np.isnan(im_replaced[tuple(idx)]):
+                        im_replaced[tuple(idx)] = np.nanmedian(im_data[data_prefix][r0:r1, c0:c1])
 
                     for e in range(im_err.shape[1]):
                         err_prefix = (frame_idx, e) + mid
-                        err_replaced[err_prefix + (row, col)] = np.nanmedian(
-                            im_err[err_prefix][r0:r1, c0:c1]
-                        )
+                        if np.isnan(err_replaced[err_prefix + (row, col)]):
+                            err_replaced[err_prefix + (row, col)] = np.nanmedian(
+                                im_err[err_prefix][r0:r1, c0:c1]
+                            )
 
     image_nan_mask = np.isnan(im_replaced)
     error_nan_mask = np.isnan(err_replaced)
@@ -140,6 +204,10 @@ def replace_bad_pixels(input_dataset, kernelsize=3, dq_thresh=1, vectorized_thre
     err_replaced[error_nan_mask] = fill_value
 
     history_msg = f"Interpolated over {bp_count} bad pixels with median filter size {kernelsize}."
+    if method == "temporal":
+        spatial_count = bp_count - temporal_count - np.count_nonzero(im_dq_bool & image_nan_mask)
+        history_msg = (f"Replaced {temporal_count} image pixels by temporal median (min_donors={min_donors}) "
+                       f"and {spatial_count} by spatial median (size {kernelsize}).")
     if image_fill_count or error_fill_count:
         history_msg += (
             f" Filled {image_fill_count} remaining image NaNs and "

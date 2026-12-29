@@ -1583,6 +1583,7 @@ def _temporal_recipe(tmp_path, level):
     inputs = []
     for index in range(5):
         pixels = np.full((8, 8), 10. + index)
+        pixels[4, 4] += 20.  # A persistent feature that spatial interpolation would erase.
         image = data.Image(pixels, pri_hdr=primary.copy(), ext_hdr=science.copy(), err=np.ones_like(pixels))
         if level == "L1":
             image.ext_hdr.update(KGAINPAR=8.7, SAT_DN=11000.)
@@ -1611,7 +1612,8 @@ def test_temporal_cr_recipe(tmp_path, level):
     """
     recipe = _temporal_recipe(tmp_path, level)
     if level == "L3":
-        recipe["steps"].append({"name": "replace_bad_pixels"})
+        recipe["steps"].append({"name": "replace_bad_pixels",
+                                "keywords": {"method": "temporal", "min_donors": 4}})
     recipe["steps"].append({"name": "save"})
     hit = data.Image(walker.run_recipe(recipe, save_recipe_file=False)[2])
     assert hit.ext_hdr["DATALVL"] == level
@@ -1623,21 +1625,25 @@ def test_temporal_cr_recipe(tmp_path, level):
         assert hit.ext_hdr["SAT_DN"] == 11000.
         np.testing.assert_array_equal(hit.hdu_list["BIAS"].data, np.arange(8.) + 1200.)
     else:
-        assert hit.data[4, 4] == 12.  # Interpolated from the DQ mask.
+        assert hit.data[4, 4] == 32.  # Temporal median at the persistent feature.
 
 
 @pytest.mark.parametrize("ram_heavy", [False, True])
-def test_temporal_cr_requires_full_stack_before_any_step(tmp_path, ram_heavy):
+@pytest.mark.parametrize("step_name", ["detect_cosmic_rays_temporal", "replace_bad_pixels"])
+def test_temporal_requires_full_stack_before_any_step(tmp_path, ram_heavy, step_name):
     """Reject split stacks and header-only inputs unless the step is skipped.
 
     Args:
         tmp_path (pathlib.Path): Temporary recipe directory.
         ram_heavy (bool): Use headers only if true, otherwise split the stack.
+        step_name (str): Temporal step to run on its own.
     """
     recipe = _temporal_recipe(tmp_path, "L3")
+    if step_name == "replace_bad_pixels":
+        recipe["steps"] = [{"name": step_name, "keywords": {"method": "temporal"}}]
     recipe.update(ram_heavy=ram_heavy, process_in_chunks=not ram_heavy, drpconfig={"chunk_size": 2})
     recipe["steps"].insert(0, {"name": "save", "keywords": {"ram_heavy_save": ram_heavy}})
-    with pytest.raises(ValueError, match="detect_cosmic_rays_temporal requires the full input stack"):
+    with pytest.raises(ValueError, match=f"{step_name} requires the full input stack"):
         walker.run_recipe(recipe, save_recipe_file=False)
     assert not os.listdir(recipe["outputdir"])
     recipe["steps"][1]["skip"] = True

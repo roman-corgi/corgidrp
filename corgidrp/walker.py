@@ -880,8 +880,8 @@ def run_recipe(recipe, save_recipe_file=True, prev_recipes=None):
         list: list of filepaths to the saved files, or None if no files were saved
 
     Raises:
-        ValueError: If temporal cosmic ray detection would receive only headers
-            or a partial stack of frames.
+        ValueError: If a temporal step would receive only headers or a partial
+            stack of frames.
     """
     if isinstance(recipe, str):
         # need to load in
@@ -943,14 +943,17 @@ def run_recipe(recipe, save_recipe_file=True, prev_recipes=None):
 
     try:
         # Check before any chunk runs, even when the temporal step follows a save.
-        if (ram_heavy_bool or len(filelist_chunks) > 1) and any(
-            step["name"] == "detect_cosmic_rays_temporal" and not step.get("skip", False)
-            for step in recipe["steps"]
-        ):
-            raise ValueError(
-                "detect_cosmic_rays_temporal requires the full input stack in memory. "
-                "Disable ram_heavy and process_in_chunks or skip the temporal step."
-            )
+        if ram_heavy_bool or len(filelist_chunks) > 1:
+            for step in recipe["steps"]:
+                if step.get("skip", False):
+                    continue
+                temporal_fill = (step["name"] == "replace_bad_pixels"
+                                 and step.get("keywords", {}).get("method") == "temporal")
+                if step["name"] == "detect_cosmic_rays_temporal" or temporal_fill:
+                    raise ValueError(
+                        f"{step['name']} requires the full input stack in memory. "
+                        "Disable ram_heavy and process_in_chunks or skip the temporal step."
+                    )
         tot_steps = len(recipe["steps"])
         save_step = False
         output_filepaths = []
