@@ -125,6 +125,14 @@ def test_split_dataset():
     sliced_datasets, unique_combos = orig_dataset.split_dataset(exthdr_keywords=['EXPTIME',])
     assert len(sliced_datasets) == 2
 
+    # A crop origin can be absent from native frames and set on cropped frames.
+    image2.ext_hdr["DETPIX0X"] = 10
+    image4.ext_hdr["DETPIX0X"] = 10
+    with pytest.raises(KeyError):
+        orig_dataset.split_dataset(exthdr_keywords=["DETPIX0X"])
+    groups, _ = orig_dataset.split_dataset(exthdr_keywords=["DETPIX0X"], group_missing=True, return_indices=True)
+    assert {tuple(group) for group in groups} == {(0, 2), (1, 3)}
+
 
 def test_split_dataset_tolerances():
     """
@@ -145,16 +153,24 @@ def test_split_dataset_tolerances():
         image.ext_hdr['FSMY'] = fsmy
         image.pri_hdr['TARGET'] = target
 
+    # Returning indices must leave the original frames linked to their DQ cube.
+    split_options = dict(exthdr_keywords=['FSMX', 'FSMY'], tolerances={'FSMX': 5., 'FSMY': 5.})
+    index_groups, index_combos = orig_dataset.split_dataset(return_indices=True, **split_options)
+    assert all(np.shares_memory(frame.dq, orig_dataset.all_dq[i]) for i, frame in enumerate(orig_dataset))
+    np.testing.assert_array_equal(index_groups, [[0, 2, 4], [1, 3, 5]])
+
     # Without a tolerance every frame has its own unique position, so nothing groups
     sliced_datasets, _ = orig_dataset.split_dataset(exthdr_keywords=['FSMX', 'FSMY'])
     assert len(sliced_datasets) == 6
 
     # With a tolerance wider than the drift but narrower than the dither throw, the frames
     # group into the two dither positions
-    sliced_datasets, unique_combos = orig_dataset.split_dataset(
-        exthdr_keywords=['FSMX', 'FSMY'], tolerances={'FSMX': 5., 'FSMY': 5.})
+    sliced_datasets, unique_combos = orig_dataset.split_dataset(**split_options)
     assert len(sliced_datasets) == 2
     assert all(len(sub_dataset) == 3 for sub_dataset in sliced_datasets)
+    assert index_combos == unique_combos
+    for indices, subset in zip(index_groups, sliced_datasets):
+        np.testing.assert_array_equal(orig_dataset.frames[indices], subset.frames)
 
     # The unique values reported for a keyword with a tolerance are each group's mean
     assert sorted(round(float(combo[0]), 6) for combo in unique_combos) == \

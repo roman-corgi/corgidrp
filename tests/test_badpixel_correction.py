@@ -345,6 +345,64 @@ def test_replace_bps_fill_value(vectorized_threshold, fill_value):
     assert np.isfinite(map_coordinates(cleaned_dataset[0].data, np.indices((7, 7)))).all()
 
 
+@pytest.mark.parametrize("vectorized_threshold", [1.0, 0.0], ids=["sparse", "vectorized"])
+def test_replace_bps_temporal(monkeypatch, vectorized_threshold):
+    """Use eligible donors at the same pixel and fall back per ERR layer.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enable individual error layers.
+        vectorized_threshold (float): Select the spatial fallback path.
+    """
+    monkeypatch.setattr(corgidrp, "track_individual_errors", True)
+    pri, ext, _, _ = mocks.create_default_L3_headers()
+    frame = Image(np.full((3, 3), 10.), pri, ext, err=np.ones((2, 3, 3)))
+    stack = Dataset([frame.copy() for _ in range(11)])
+
+    # Exactly five valid donors remain with median 6, distinct from the
+    # spatial median (10) and the temporal mean (24).
+    stack.all_data[:, 1, 1] = [900, 2, 900, 4, 6, 900, 8, 100, 900, np.nan, 900]
+    stack[0].dq[1, 1] = 128
+    stack[2].pri_hdr["VISITID"] = "other"
+    stack[5].ext_hdr["EXPTIME"] *= 2
+    stack[8].ext_hdr["SATSPOTS"] = 1
+    stack[10].dq[1, 1] = 4  # Below the repair threshold but still excluded as a donor.
+    stack.all_err[:, 0, 1, 1] = [90, 3, 90, 5, 7, 90, 9, 11, 90, 90, 90]
+    stack.all_err[:, 1, 1, 1] = 20
+    stack[1].err[1, 1, 1] = np.nan  # Only four donors for this layer.
+    original = stack.copy()
+
+    result = replace_bad_pixels(stack, method="temporal", dq_thresh=128,
+                                vectorized_threshold=vectorized_threshold)
+
+    assert result[0].data[1, 1] == 6
+    np.testing.assert_array_equal(result[0].err[:, 1, 1], [7, 1])
+    assert result[10].data[1, 1] == 900
+    np.testing.assert_array_equal(result.all_dq, original.all_dq)
+    np.testing.assert_array_equal(stack.all_data, original.all_data)
+    np.testing.assert_array_equal(stack.all_err, original.all_err)
+
+
+def test_replace_bps_temporal_fallback():
+    """Keep beams separate and never use repaired neighbors for spatial fallback."""
+    pri, ext, _, _ = mocks.create_default_L3_headers()
+    frame = Image(np.ones((2, 5, 5)), pri, ext)
+    stack = Dataset([frame.copy() for _ in range(4)])
+    stack.all_data[1:, 0] = 20
+    stack.all_data[1:, 1] = 30
+    stack[0].dq[:, 1:4, 1:4] = 128
+    stack.all_dq[:, :, 2, 2] = 1  # Permanent defect in both beams.
+    stack[3].ext_hdr["SATSPOTS"] = 1
+    stack[3].data[0] = 40
+    stack[3].dq[0, 0, 0] = 128
+
+    result = replace_bad_pixels(stack, method="temporal", min_donors=2, fill_value=-1)
+
+    np.testing.assert_array_equal(result[0].data[:, 1, 1], [20, 30])
+    np.testing.assert_array_equal(result[0].data[:, 2, 2], [-1, -1])
+    assert result[1].data[0, 2, 2] == 20  # Spatial neighbors available.
+    assert result[3].data[0, 0, 0] == 40  # Satellite frame uses its own neighbors.
+
+
 def test_replace_bps_unflagged_nans():
     """Default to zero for pre-existing NaNs when no pixels are DQ-flagged."""
     pri_hdr, ext_hdr, _, _ = mocks.create_default_L3_headers()

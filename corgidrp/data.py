@@ -296,10 +296,9 @@ class Dataset():
         for i, frame in enumerate(self.frames):
             frame.err = self.all_err[i]
 
-    def split_dataset(self, prihdr_keywords=None, exthdr_keywords=None, tolerances=None):
-        """
-        Splits up this dataset into multiple smaller datasets that have the same set of header keywords
-        The code uses all keywords together to determine an unique group
+    def split_dataset(self, prihdr_keywords=None, exthdr_keywords=None, tolerances=None,
+                      return_indices=False, group_missing=False):
+        """Group frames by the combination of selected header values.
 
         Args:
             prihdr_keywords (list of str): list of primary header keywords to split
@@ -312,10 +311,22 @@ class Dataset():
                 Any keyword not listed here is still matched exactly. The frames themselves are
                 never modified, but the unique values returned for a keyword given a tolerance
                 are the mean of each group rather than any one frame's value.
+            return_indices (bool): Return arrays of original frame indices in place
+                of sub-datasets, avoiding allocation of their data cubes. Defaults to False.
+            group_missing (bool): Group missing or blank values of a keyword together,
+                separately from populated values. Defaults to False, which requires
+                every requested keyword and omits groups with null values.
 
         Returns:
-            list of datasets: list of sub datasets
-            list of tuples: list of each set of unique header keywords. pri_hdr keywords occur before ext_hdr keywords
+            tuple: List of sub-datasets or index arrays and the corresponding list of
+            unique header values, with primary keywords first. With ``return_indices=True``,
+            each group is an integer array of shape ``(n_group_frames,)`` indexing
+            the original dataset's frame axis.
+
+        Raises:
+            KeyError: If a requested keyword is absent and group_missing is False.
+            ValueError: If keywords are missing from the request or a tolerance
+                refers to an unselected keyword or nonfinite values.
         """
         if prihdr_keywords is None and exthdr_keywords is None:
             raise ValueError("No prihdr or exthdr keywords passed in to split dataset")
@@ -324,14 +335,14 @@ class Dataset():
         col_vals = []
         if prihdr_keywords is not None:
             for key in prihdr_keywords:
-                dataset_vals = [frame.pri_hdr[key] for frame in self.frames]
+                dataset_vals = [frame.pri_hdr.get(key) if group_missing else frame.pri_hdr[key] for frame in self.frames]
 
                 col_names.append(key)
                 col_vals.append(dataset_vals)
 
         if exthdr_keywords is not None:
             for key in exthdr_keywords:
-                dataset_vals = [frame.ext_hdr[key] for frame in self.frames]
+                dataset_vals = [frame.ext_hdr.get(key) if group_missing else frame.ext_hdr[key] for frame in self.frames]
 
                 col_names.append(key)
                 col_vals.append(dataset_vals)
@@ -358,14 +369,17 @@ class Dataset():
                             start = j
                     col_vals[i] = representatives
 
-        all_data = np.array(col_vals).T
+        all_data = np.array(col_vals, dtype=object if group_missing else None).T
 
         # track all combinations
         df = pd.DataFrame(data=all_data, columns=col_names)
 
-        grouped = df.groupby(col_names)
+        grouped = df.groupby(col_names, dropna=not group_missing)
 
         unique_vals = list(grouped.indices.keys()) # each unique set of values
+        if return_indices:
+            return list(grouped.indices.values()), unique_vals
+
         split_datasets = []
         for combo in grouped.indices:
             dataset_indices = grouped.indices[combo]
