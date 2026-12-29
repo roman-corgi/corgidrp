@@ -515,8 +515,9 @@ def test_prop_err_dq_preserves_native_registration(mode, new_center):
     assert errs.shape == science.all_err[0].shape
     assert np.all(np.isnan(errs))
     for frame, (primary, extension, pixels, errors, quality) in zip(frames, snapshots):
-        assert frame.pri_hdr == primary
-        assert frame.ext_hdr == extension
+        # Compare cards directly without serializing long mock FITS comments.
+        assert fits.HeaderDiff(frame.pri_hdr, primary, ignore_blank_cards=False).identical
+        assert fits.HeaderDiff(frame.ext_hdr, extension, ignore_blank_cards=False).identical
         np.testing.assert_array_equal(frame.data, pixels)
         np.testing.assert_array_equal(frame.err, errors)
         np.testing.assert_array_equal(frame.dq, quality)

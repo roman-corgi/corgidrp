@@ -4,8 +4,8 @@ Run with the optional corgisim/PROPER environment, for example::
 
     python corgidrp/data/generate_default_ct.py --workers 12
 
-B1 NFOV uses extra radii near both working angles (see B1_NFOV_RADII).
-Other modes use five evenly spaced radii, including the limits in MODES.
+Imaging uses extra radii near both working angles (B1_NFOV_RADII and
+WFOV_RADII). SPEC and SPECROT use five evenly spaced radii from MODES.
 Pass --radial-samples to use a uniform grid instead. For example, to sample
 B1 NFOV at every integer separation from 3 through 9 λ₀/D, run::
 
@@ -65,6 +65,10 @@ MODES = {
 # turn back toward the mask and overlap the brighter, in-field PSFs.
 B1_NFOV_RADII = (2.5, 2.75, 3., 3.25, 3.5, 3.75, 4., 4.5, 6., 7.5, 8.,
                  8.5, 8.75, 9., 9.25, 9.5)
+# B1 and B4 share the WFOV mask in λ₀/D. Sample the 6 and 20 λ₀/D
+# transitions at 0.25 λ₀/D intervals inside the transmitting annulus.
+WFOV_RADII = (5.75, 6., 6.25, 6.5, 6.75, 7., 7.5, 9.5, 13., 16.5, 18.5,
+              19., 19.25, 19.5, 19.75, 20., 20.25)
 DEFAULT_VALID_DATE = '2026-12-05T00:00:00.000'
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / 'default_calibs'
 
@@ -216,6 +220,8 @@ def sample_offsets(mode, mask=None, radial_samples=None):
     _, _, _, inner_radius, outer_radius = MODES[mode]
     if mode == 'b1_nfov' and radial_samples is None:
         radii = B1_NFOV_RADII
+    elif mode in ('b1_wfov', 'b4_wfov') and radial_samples is None:
+        radii = WFOV_RADII
     else:
         radii = np.linspace(inner_radius, outer_radius, radial_samples or 5)
     if mask is None:

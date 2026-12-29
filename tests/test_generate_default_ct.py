@@ -78,17 +78,24 @@ def test_default_cli_regenerates_all_five_products(generator):
     assert args.valid_date.mjd == pytest.approx(Time('2026-12-05', scale='utc').mjd)
 
 
-def test_nfov_edge_sampling_and_uniform_override(generator):
-    """Resolve the B1 transitions while retaining the original grid and CLI override."""
-    offsets = generator.sample_offsets('b1_nfov')
+@pytest.mark.parametrize('mode', ['b1_nfov', 'b1_wfov', 'b4_wfov'])
+def test_imaging_edge_sampling_and_uniform_override(generator, mode):
+    """Resolve both transitions while retaining the original grid and CLI override."""
+    offsets = generator.sample_offsets(mode)
     radii, counts = np.unique(np.round(np.hypot(*offsets.T), 5), return_counts=True)
     assert np.all(counts == 8)
-    assert set(np.linspace(3, 9, 5)).issubset(radii)
-    assert radii[:7] == pytest.approx(np.linspace(2.5, 4, 7))
-    assert radii[-5:] == pytest.approx(np.linspace(8.5, 9.5, 5))
+    if mode == 'b1_nfov':
+        limits = (3, 9)
+        assert radii[:7] == pytest.approx(np.linspace(2.5, 4, 7))
+        assert radii[-5:] == pytest.approx(np.linspace(8.5, 9.5, 5))
+    else:
+        limits = (6, 20)
+        assert radii[:6] == pytest.approx(np.linspace(5.75, 7, 6))
+        assert radii[-6:] == pytest.approx(np.linspace(19, 20.25, 6))
+    assert set(np.linspace(*limits, 5)).issubset(radii)
     args = generator.parse_arguments(['--radial-samples', '7'])
-    uniform = generator.sample_offsets('b1_nfov', radial_samples=args.radial_samples)
-    assert np.hypot(*uniform.T) == pytest.approx(np.repeat(np.arange(3, 10), 8))
+    uniform = generator.sample_offsets(mode, radial_samples=args.radial_samples)
+    assert np.hypot(*uniform.T) == pytest.approx(np.repeat(np.linspace(*limits, 7), 8))
 
 
 def test_bowtie_sampling(generator):
@@ -131,10 +138,10 @@ def test_packaged_normalized_psfs(generator, mode):
         assert settings == fluxcal.get_aper_phot_kwargs(header['CFAMNAME'])
         star = data.Image(reference.data, pri_hdr=calibration.pri_hdr.copy(), ext_hdr=reference.header.copy())
         assert header['UNOCAPFL'] == pytest.approx(fluxcal.measure_unocculted_flux(star, settings))
-        if mode == 'b1_nfov':
-            # Avoid sampling past the field stop where core positions fold back inward.
-            radii = np.hypot(*(calibration.ct_excam[:2] - 512.)).reshape(16, 8)
-            assert np.all(np.diff(np.median(radii, axis=1)) > 0)
+        np.testing.assert_allclose(offsets.T, generator.sample_offsets(mode))
+        # Avoid sampling past the field stop where core positions fold back inward.
+        radii = np.hypot(*(calibration.ct_excam[:2] - 512.)).reshape(-1, 8)
+        assert np.all(np.diff(np.median(radii, axis=1)) > 0)
 
 
 def test_cli_accepts_per_mode_solutions_and_reference_epoch(generator, dm_files):

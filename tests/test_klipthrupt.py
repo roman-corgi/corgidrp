@@ -14,6 +14,7 @@ import pytest
 import numpy as np
 import os
 import itertools
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 ## Helper functions/quantities
@@ -1362,9 +1363,14 @@ def test_packaged_default_injection_recovery(mode, tmp_path):
     for frame in list(science)+list(reference):
         for keyword in ('CFAMNAME', 'FPAMNAME', 'SPAMNAME', 'LSAMNAME', 'FSAMNAME'):
             frame.ext_hdr[keyword] = calibration.ext_hdr[keyword]
-    result = do_psf_subtraction(science, calibration, reference_star_dataset=reference,
-                                outdir=str(tmp_path), kt_snr=1000., num_processes=1,
-                                numbasis=[1], mode='RDI')
+    # Near the WFOV mask edges, measured PSF centers span less than the nominal field.
+    coverage = nullcontext()
+    if mode.endswith('_wfov'):
+        coverage = pytest.warns(UserWarning, match='IWA/OWA changed.*calibration coverage')
+    with coverage:
+        result = do_psf_subtraction(science, calibration, reference_star_dataset=reference,
+                                    outdir=str(tmp_path), kt_snr=1000., num_processes=1,
+                                    numbasis=[1], mode='RDI')
     throughput = result[0].hdu_list['TOT_THRU'].data
     assert throughput.shape[1] >= 2
     assert np.all(np.isfinite(throughput))
