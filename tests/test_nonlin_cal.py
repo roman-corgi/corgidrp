@@ -8,6 +8,7 @@ noises included. The assumed flux map is a realistic pupil image.
 import os
 import pytest
 import warnings
+import datetime
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -15,9 +16,11 @@ from pathlib import Path
 import test_check
 import corgidrp
 from corgidrp import check
-from corgidrp.data import Image, Dataset, NonLinearityCalibration
+from corgidrp.data import Image, Dataset, NonLinearityCalibration, DetectorParams
 from corgidrp.sorting import sort_pupilimg_frames
-from corgidrp.calibrate_nonlin import (calibrate_nonlin, CalNonlinException, nonlin_params_default)
+from corgidrp.l1_to_l2a import detect_cosmic_rays
+from corgidrp.calibrate_nonlin import (calibrate_nonlin, CalNonlinException, nonlin_params_default,
+                                       saturation_exclusion_masks)
 from corgidrp.mocks import (make_fluxmap_image, nonlin_coefs)
 
 def setup_module():
@@ -341,7 +344,111 @@ def test_nonlin_params():
         calibrate_nonlin(dataset_nl, n_cal, n_mean, norm_val, min_write, max_write,
                         nonlin_params=nonlin_params_bad)
  
+def test_exclude_saturated():
+    """
+    Exposure times in which part of the pupil saturates are used when exclude_saturated is True, with the same 
+    pixels averaged at every exposure time.
+
+    The frames are simulated with a linear detector that clips at the pixel full well, at EM gain 1.  The pupil 
+    is not uniform, so its brightest pixels saturate in the longer exposures.
+    """
+    here = os.path.abspath(os.path.dirname(__file__))
+    fluxmap = np.load(Path(here,'test_data','FluxMap1024.npy'))
+    fluxmap[fluxmap < 50] = 0
+    fluxmap = 0.8*fluxmap # e/s/px; the pupil is at about 540 to 700 DN/s
+    kgain = 8.7 # e-/DN
+    bias = 2000 # e-
+    rn = 10 # e-
+    detector_params = DetectorParams({})
+    fwc_dn = detector_params.params['FWC_PP_E']/kgain
+    np.random.seed(121)
+    # mean frame set, then the ramp; the first exposure time of the ramp is repeated at the end
+    n_mean_sat = 3
+    n_per_set = 3
+    exptimes = [5.0]*n_mean_sat
+    for exptime in [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 15.0, 16.0, 2.0]:
+        exptimes += [exptime]*n_per_set
+    start = datetime.datetime(2026, 12, 9, 17, 0, 0)
+    frame_list = []
+    for i, exptime in enumerate(exptimes):
+        image_sim = make_fluxmap_image(fluxmap, bias, kgain, rn, 1.0, exptime, [0.0, 0.0, 0.0, 1.0])
+        image_sim.data = np.minimum(image_sim.data, fwc_dn) # full well
+        timestamp = (start + datetime.timedelta(seconds=30*i)).isoformat(timespec='milliseconds')
+        image_sim.ext_hdr['DATETIME'] = timestamp
+        image_sim.ext_hdr['SCTSRT'] = timestamp
+        image_sim.pri_hdr['OBSNAME'] = 'MNFRAME' if i < n_mean_sat else 'NONLIN'
+        frame_list.append(image_sim)
+    dataset_sat = Dataset(frame_list)
+    n_sets = 9 # exposure times of the ramp
+
+    # 1. As in the nonlinearity recipe: every saturated pixel of the pupil starts a cosmic ray box, and the 
+    # exposure times that lose too much of the pupil are not used
+    dataset_default = detect_cosmic_rays(dataset_sat, detector_params, mode='full', cosm_filter=1)
+    details_default = {}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
+        calibrate_nonlin(dataset_default, 1, n_mean_sat, details=details_default)
+    default_gain = details_default['gains'][0]
+    assert len(default_gain['exptime']) == n_sets
+    assert default_gain['exclusion_mask'] is None
+    assert default_gain['num_used_pixels'] == default_gain['num_pupil_pixels']
+    used_default = np.isfinite(default_gain['mean_signal'])
+    assert used_default[0] and not used_default[-1]
+    assert used_default.sum() < n_sets
+
+    # 2. Source-saturated pixels not searched for cosmic rays, and left out of every frame of the ramp
+    dataset_skip = detect_cosmic_rays(dataset_sat, detector_params, mode='full', cosm_filter=1, skip_source_sat=True)
+    details = {}
+    nonlin_out = calibrate_nonlin(dataset_skip, 1, n_mean_sat, exclude_saturated=True, details=details)
+    gain = details['gains'][0]
+    # every exposure time is used, up to a higher signal than by default
+    assert np.all(np.isfinite(gain['mean_signal']))
+    assert np.nanmax(gain['mean_signal']) > np.nanmax(default_gain['mean_signal']) + 1000
+    # the pixels left out are those flagged as saturated in at least one frame of the ramp
+    excl_masks, sat_counts, emgains = saturation_exclusion_masks(dataset_skip)
+    assert emgains == [1.0]
+    sat_any = np.any([(frame.dq & 32) > 0 for frame in dataset_skip if frame.pri_hdr['OBSNAME'] == 'NONLIN'], axis=0)
+    assert np.array_equal(excl_masks[0], sat_any)
+    assert np.array_equal(gain['exclusion_mask'], sat_any)
+    assert np.array_equal(sat_counts[0] > 0, sat_any)
+    assert sat_counts[0].max() <= n_per_set*(n_sets + 1)
+    pupil = details['mask']
+    assert gain['num_pupil_pixels'] == pupil.sum()
+    assert gain['num_used_pixels'] == (pupil & ~sat_any).sum()
+    assert 0.2*pupil.sum() < gain['num_used_pixels'] < 0.9*pupil.sum()
+    # no saturated value is left in the pixels that are averaged, in any frame of the ramp
+    for frame in dataset_skip:
+        if frame.pri_hdr['OBSNAME'] == 'NONLIN':
+            assert not np.any(frame.dq[pupil & ~sat_any] & 32)
+    # the simulated detector is linear: the response of the pixels that are kept is linear at every exposure time
+    assert np.allclose(gain['rel_gain'], 1, atol=0.003)
+    assert np.allclose(nonlin_out.data[1:,1], 1, atol=0.003)
+    # the output records what went into the fit
+    history = ' '.join(str(card) for card in nonlin_out.ext_hdr['HISTORY'])
+    assert '{0} of {0} exposure times used'.format(n_sets) in history
+    assert 'pupil pixels left out' in history
+
+    # 3. A grown mask leaves out more pixels, and contains the mask that is not grown
+    grown_masks, _, _ = saturation_exclusion_masks(dataset_skip, sat_grow=1)
+    assert grown_masks[0].sum() > excl_masks[0].sum()
+    assert np.all(grown_masks[0][excl_masks[0]])
+
+    # 4. Averaging at each exposure time whatever pixels are not saturated in it (percent_pupil = 0, no 
+    # exclusion mask) leaves the brightest pixels out of the long exposures only, which looks like a 
+    # loss of response at high signal
+    details_changing = {}
+    calibrate_nonlin(dataset_skip, 1, n_mean_sat, percent_pupil=0, details=details_changing)
+    assert details_changing['gains'][0]['rel_gain'][-1] < 0.99
+
+    # bad inputs
+    with pytest.raises(TypeError):
+        calibrate_nonlin(dataset_skip, 1, n_mean_sat, exclude_saturated=True, sat_grow=-1)
+    with pytest.raises(TypeError):
+        calibrate_nonlin(dataset_skip, 1, n_mean_sat, details=[])
+
 if __name__ == '__main__':
+    print('Running test_exclude_saturated')
+    test_exclude_saturated()
     print('Running setup_module')
     setup_module()
     print('Running test_nonlin_params')

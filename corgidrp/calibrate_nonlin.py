@@ -8,6 +8,7 @@ import pandas as pd
 from pathlib import Path
 import matplotlib.pyplot as plt
 from scipy.interpolate import interp1d
+from scipy.ndimage import binary_dilation
 from statsmodels.nonparametric.smoothers_lowess import lowess
 try:
     from numpy.exceptions import RankWarning
@@ -131,7 +132,7 @@ def calibrate_nonlin(dataset_nl,
                      pfit_low_cutoff1 = 2, pfit_low_cutoff2 = 1,
                      make_plot=False, plot_outdir='figures', show_plot=False,
                      verbose=False, nonlin_params=None, apply_dq = True, percent_pupil=0.99,
-                     extrapolate=False):
+                     extrapolate=False, exclude_saturated=False, sat_grow=0, details=None):
     """
     Function that derives the non-linearity calibration table for a set of DN
     and EM values.
@@ -235,7 +236,24 @@ def calibrate_nonlin(dataset_nl,
         of the data, within min_write and max_write.  Defaults to False.  Some high-DN frames may be saturated and leave 
         a long range of DN over which to linearly extrapolate, which may lead to unphysically high nonlinearity corrections there. 
         When extrapolate = False, the values on the bounds of the data are used for points outside the bounds. 
-      
+      exclude_saturated (bool): (Optional) If True, the same pixels are averaged in every frame taken with a given EM gain: 
+        the pixels that are flagged as saturated in at least one of the frames of the exposure-time ramp of that EM gain are 
+        left out of all of its frames (see saturation_exclusion_masks).  The pupil is not uniformly illuminated, so its brightest 
+        pixels saturate in the longer exposures.  By default (False) a saturated pixel is left out only of the frames in which 
+        it is flagged, so the pixels that are averaged change from one exposure time to the next, and an exposure time is not 
+        used at all when less than percent_pupil of the pupil is left.  With this option percent_pupil applies to the pixels 
+        that remain after the exclusion.  Run detect_cosmic_rays with skip_source_sat = True before using it: otherwise the 
+        pixels around every saturated pixel of the pupil are flagged as a cosmic ray, and they are still left out frame by 
+        frame.  Defaults to False.
+      sat_grow (int): (Optional) Only used if exclude_saturated is True. Number of pixels by which the saturated pixels 
+        are grown in every direction to make the exclusion mask.  Defaults to 0.
+      details (dict): (Optional) If a dictionary is passed in, it is filled with intermediate results: 'mask' (boolean array, 
+        the pupil pixels selected from the mean frame) and 'gains', a list with one dictionary per EM gain, in the order of 
+        the columns of the output: 'emgain' (actual EM gain), 'exclusion_mask' (boolean array, or None if exclude_saturated is 
+        False), 'num_pupil_pixels' and 'num_used_pixels' (pupil pixels before and after the exclusion), and, for each exposure 
+        time in increasing order, 'exptime' (s), 'mean_signal' (DN, corrected for the illumination drift; NaN if the exposure 
+        time was not used) and 'rel_gain' (mean signal divided by the linear fit).  Defaults to None.
+
     Returns:
       nonlin_arr (NonLinearityCalibration): 2-D array with nonlinearity values
         for input signal level (DN) in rows and EM gain values in columns. The
@@ -246,6 +264,9 @@ def calibrate_nonlin(dataset_nl,
         nonlin_params = nonlin_params_default
         
     check_nonlin_params(nonlin_params)
+    check.nonnegative_scalar_integer(sat_grow, 'sat_grow', TypeError)
+    if details is not None and not isinstance(details, dict):
+        raise TypeError('details must be a dictionary or None')
     if dataset_nl[0].data is None:
         ram_heavy = True
     else:
@@ -516,6 +537,15 @@ def calibrate_nonlin(dataset_nl,
     
     # initialize arrays for nonlin results table
     nonlin = []
+
+    # pixels to leave out of every frame of an EM gain: those that saturate in at least one of them
+    excl_masks = None
+    if exclude_saturated:
+        excl_masks, _, _ = saturation_exclusion_masks(dataset_nl, sat_grow=sat_grow)
+    summary_lines = []
+    if details is not None:
+        details['mask'] = mask.astype(bool)
+        details['gains'] = []
     
     ######################## loop over em gain values #########################
     for gain_index in range(len(len_list)):
@@ -563,6 +593,17 @@ def calibrate_nonlin(dataset_nl,
             print('Time between repeated exposure frames for EM gain = ', actual_gain_arr[gain_index],': ',
                   (end_time_repeated - start_time_repeated).total_seconds(), 'seconds')
         
+        # Pixels averaged for this EM gain: the pupil mask, without the pixels of its exclusion mask
+        if excl_masks is not None:
+            excl_gain = excl_masks[gain_index]
+            mask_gain = np.where(excl_gain, 0, mask)
+            if not np.any(mask_gain == 1):
+                raise CalNonlinException('Every pixel of the pupil is saturated in at least one frame with EM gain = '
+                                         '{0}: no pixels are left to calibrate the nonlinearity.'.format(actual_gain_arr[gain_index]))
+        else:
+            excl_gain = None
+            mask_gain = mask
+
         # Additional setup
         mean_signal = []
         repeat_flag = 0
@@ -585,7 +626,7 @@ def calibrate_nonlin(dataset_nl,
                 # Initialize for processing of files
                 mean_frame_index = 0
                 # to be used for assessing how much of an image is thrown away from trying to mask cosmic rays
-                num_pupil_im_pixels = np.where(mask==1)[0].size 
+                num_pupil_im_pixels = np.where(mask_gain==1)[0].size 
                 if not repeat_flag:
                     if ram_heavy:
                         frame_1, bp, _, _ = mean_combine(data.Dataset(selected_files), None)
@@ -604,7 +645,9 @@ def calibrate_nonlin(dataset_nl,
                     # mean signal for this set of repeated frames
                     bp_rows, bp_cols = np.where(bp==1) 
                     frame_1[bp_rows,bp_cols] = np.nan 
-                    usable_pixels = np.where(mask - bp == 1)[0].size
+                    if excl_gain is not None:
+                        frame_1[excl_gain] = np.nan
+                    usable_pixels = np.where(mask_gain - bp == 1)[0].size
                     if usable_pixels/num_pupil_im_pixels < percent_pupil:
                         # make them all nan, which triggers frame to be ignored later on when calculating mean signal for this set of repeated frames
                         frame_1 = np.ones_like(frame_1)*np.nan
@@ -623,8 +666,8 @@ def calibrate_nonlin(dataset_nl,
                         frame_mean0 = frame_1 - frame_back
         
                         # Apply mask and calculate the positive mean
-                        frame_mean0 *= mask
-                        pupil_inds = np.where(mask==1)
+                        frame_mean0 *= mask_gain
+                        pupil_inds = np.where(mask_gain==1)
                         positive_means = frame_mean0[pupil_inds]
                         frame_mean1 = np.nanmean(positive_means) if positive_means.size > 0 else np.nan
                         mean_frame_index += 1
@@ -654,7 +697,9 @@ def calibrate_nonlin(dataset_nl,
                     # mean signal for this set of repeated frames
                     bp_rows, bp_cols = np.where(bp==1) 
                     frame_1[bp_rows,bp_cols] = np.nan 
-                    usable_pixels = np.where(mask - bp == 1)[0].size
+                    if excl_gain is not None:
+                        frame_1[excl_gain] = np.nan
+                    usable_pixels = np.where(mask_gain - bp == 1)[0].size
                     if usable_pixels/num_pupil_im_pixels < percent_pupil:
                         # make them all nan, which triggers frame to be ignored later on when calculating mean signal for this set of repeated frames
                         frame_1 = np.ones_like(frame_1)*np.nan
@@ -674,8 +719,8 @@ def calibrate_nonlin(dataset_nl,
                         frame_mean0 = frame_1 - frame_back
         
                         # Apply mask and calculate the positive mean
-                        frame_mean0 *= mask
-                        pupil_inds = np.where(mask==1)
+                        frame_mean0 *= mask_gain
+                        pupil_inds = np.where(mask_gain==1)
                         positive_means = frame_mean0[pupil_inds]
                         frame_mean1 = np.nanmean(positive_means) if positive_means.size > 0 else np.nan                        
                         mean_frame_index += 1
@@ -702,7 +747,9 @@ def calibrate_nonlin(dataset_nl,
                     # mean signal for this set of repeated frames
                     bp_rows, bp_cols = np.where(bp==1) 
                     frame_1[bp_rows,bp_cols] = np.nan 
-                    usable_pixels = np.where(mask - bp == 1)[0].size
+                    if excl_gain is not None:
+                        frame_1[excl_gain] = np.nan
+                    usable_pixels = np.where(mask_gain - bp == 1)[0].size
                     if usable_pixels/num_pupil_im_pixels < percent_pupil:
                         # make them all nan, which triggers frame to be ignored later on when calculating mean signal for this set of repeated frames
                         frame_1 = np.ones_like(frame_1)*np.nan
@@ -717,8 +764,8 @@ def calibrate_nonlin(dataset_nl,
                         roi_frame = frame_1[rowroi[0]:rowroi[-1]+1, colroi[0]:colroi[-1]+1] - frame_back
                         frame_count0 = np.sum(roi_frame)
                         frame_mean0 = frame_1 - frame_back
-                        frame_mean0 *= mask
-                        pupil_inds = np.where(mask==1)
+                        frame_mean0 *= mask_gain
+                        pupil_inds = np.where(mask_gain==1)
                         positive_means = frame_mean0[pupil_inds]
                         frame_mean1 = np.nanmean(positive_means) if positive_means.size > 0 else np.nan        
                         mean_frame_index += 1
@@ -786,6 +833,8 @@ def calibrate_nonlin(dataset_nl,
         # Fit a polynomial to selected points (excluding some points)
         good_inds = np.where(~np.isnan(corr_mean_signal_sorted))
         #print('For gain of ', actual_gain_arr[gain_index], ':  ', len(good_inds[0]), ' good_inds out of ', len(corr_mean_signal_sorted))
+        all_exp_times_sorted = filt_exp_times_sorted.copy()
+        all_mean_signal_sorted = corr_mean_signal_sorted.copy()
         filt_exp_times_sorted = filt_exp_times_sorted[good_inds[0]]
         corr_mean_signal_sorted = corr_mean_signal_sorted[good_inds[0]]
         p0 = np.polyfit(filt_exp_times_sorted, corr_mean_signal_sorted, 1)
@@ -821,6 +870,26 @@ def calibrate_nonlin(dataset_nl,
         
         # Calculating relative gain
         rel_gain = corr_mean_signal_sorted / y1
+
+        # Record of what went into the fit for this EM gain
+        num_pupil_pixels = int(np.sum(mask == 1))
+        num_used_pixels = int(np.sum(mask_gain == 1))
+        summary = 'EM gain {0:.6g}: {1} of {2} exposure times used, mean signal {3:.0f} to {4:.0f} DN'.format(
+            actual_gain_arr[gain_index], len(corr_mean_signal_sorted), len(all_mean_signal_sorted),
+            np.min(corr_mean_signal_sorted), np.max(corr_mean_signal_sorted))
+        if excl_gain is not None:
+            summary += '; {0} of {1} pupil pixels left out, saturated in at least one frame'.format(
+                num_pupil_pixels - num_used_pixels, num_pupil_pixels)
+        summary_lines.append(summary)
+        if verbose:
+            print(summary)
+        if details is not None:
+            all_rel_gain = np.full(len(all_mean_signal_sorted), np.nan)
+            all_rel_gain[good_inds[0]] = rel_gain
+            details['gains'].append({'emgain': actual_gain_arr[gain_index], 'exclusion_mask': excl_gain,
+                                     'num_pupil_pixels': num_pupil_pixels, 'num_used_pixels': num_used_pixels,
+                                     'exptime': all_exp_times_sorted, 'mean_signal': all_mean_signal_sorted,
+                                     'rel_gain': all_rel_gain})
         
         # Smoothing the relative gain data; larger 'lowess_frac' gives smoother curve
         rel_gain_smoothed = lowess(rel_gain, 
@@ -932,11 +1001,65 @@ def calibrate_nonlin(dataset_nl,
             invalid_nln_keywords.remove(key)
     prhdr, exthdr, errhdr, dqhdr = check.merge_headers(dataset_nl, invalid_keywords=invalid_nln_keywords)
     exthdr['HISTORY'] = f"Non-linearity calibration derived from a set of frames on {exthdr['DATETIME']}"
+    if exclude_saturated:
+        exthdr['HISTORY'] = ('Pixels saturated in at least one frame of an EM gain were left out of all of its frames '
+                             '(sat_grow = {0})').format(sat_grow)
+    for summary in summary_lines:
+        exthdr['HISTORY'] = summary
     # Just for the purpose of getting the instance created
     nonlin = data.NonLinearityCalibration(nonlin_data,
         prhdr, exthdr, dataset_nl)
     
     return nonlin
+
+def saturation_exclusion_masks(dataset, sat_grow=0, sat_dqval=32):
+    """
+    Finds, for each commanded EM gain of a nonlinearity dataset, the pixels that are flagged as
+    saturated in at least one of the frames of its exposure-time ramp.  Leaving these pixels out of
+    every frame of the ramp lets the same pixels be averaged at every exposure time (see
+    exclude_saturated in calibrate_nonlin).  The frames used to build the mean frame (OBSNAME
+    'MNFRAME') are not part of a ramp and are not surveyed.
+
+    Args:
+        dataset (corgidrp.Dataset): The frames passed in to calibrate_nonlin, with the DQ flags of
+            detect_cosmic_rays.
+        sat_grow (int): (Optional) Number of pixels by which the saturated pixels are grown in every
+            direction to make the mask.  Defaults to 0.
+        sat_dqval (int): (Optional) DQ value of full-well saturation.  Defaults to 32.
+
+    Returns:
+        list of np.array: for each commanded EM gain, boolean array that is True in the pixels to leave out
+        list of np.array: for each commanded EM gain, the number of frames in which each pixel is flagged as saturated
+        list: the commanded EM gains, in the order of the two lists above, which is the order of the columns of 
+            the nonlinearity table
+    """
+    check.nonnegative_scalar_integer(sat_grow, 'sat_grow', TypeError)
+    # Increasing commanded EM gain: the order in which nonlin_kgain_dataset_2_stack splits the dataset.
+    # The frames are grouped here without making new Datasets, which would copy their arrays.
+    emgains = sorted(set(frame.ext_hdr['EMGAIN_C'] for frame in dataset))
+    excl_masks = []
+    sat_counts = []
+    for emgain in emgains:
+        sat_count = None
+        for frame in dataset:
+            if frame.ext_hdr['EMGAIN_C'] != emgain or str(frame.pri_hdr['OBSNAME']).upper() == 'MNFRAME':
+                continue
+            if frame.data is None: # RAM-heavy mode: only the headers are in memory
+                dq = data.Image(frame.filepath).dq
+            else:
+                dq = frame.dq
+            saturated = np.bitwise_and(dq.astype(int), sat_dqval) > 0
+            if sat_count is None:
+                sat_count = np.zeros(saturated.shape, dtype=int)
+            sat_count += saturated
+        if sat_count is None:
+            raise CalNonlinException('No frames of an exposure-time ramp found for commanded EM gain = {0}.'.format(emgain))
+        excl_mask = sat_count > 0
+        if sat_grow > 0:
+            excl_mask = binary_dilation(excl_mask, iterations=sat_grow)
+        excl_masks.append(excl_mask)
+        sat_counts.append(sat_count)
+    return excl_masks, sat_counts, emgains
 
 def nonlin_kgain_dataset_2_stack(dataset, apply_dq = True, cal_type='nonlin', dataset_copy=True):
     """
