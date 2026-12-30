@@ -1433,12 +1433,53 @@ def compute_distortion(pos1, meas_offset, sky_offset, meas_errs, platescale, nor
     return (distortion_coeffs, fitorder)
   
   
+def reference_group(groups, fsm_tolerance=5.):
+    """
+    Index of the group that defines the reported boresight: the one whose FSM offset (median FSMX, FSMY of its frames)
+    is closest to zero, assuming the dither pattern is centered on FSM (0, 0). Offsets within fsm_tolerance of the
+    smallest count as equal, and the first such group in input order is taken, so that of several pointings dithered
+    about the same FSM center the first one is chosen. Missing or non-numeric FSMX/FSMY values are ignored; if no group
+    has them, the first group is the reference.
+
+    Args:
+        groups (list of corgidrp.data.Dataset): The frames of each group, in input order
+        fsm_tolerance (float): Offsets [mas] that differ by less than this count as equal (default: 5)
+
+    Returns:
+        int: Index of the reference group
+    """
+    offsets = np.array([np.hypot(*group_fsm(group)) for group in groups])
+    if np.all(np.isnan(offsets)):
+        return 0
+    return int(np.flatnonzero(offsets <= np.nanmin(offsets) + fsm_tolerance)[0])
+
+def group_fsm(group):
+    """
+    Median FSMX, FSMY of the frames of a group, from the extension or primary header; missing or non-numeric values
+    are ignored and give NaN if no frame has one.
+
+    Args:
+        group (corgidrp.data.Dataset): The frames of the group
+
+    Returns:
+        np.ndarray: Median FSMX and FSMY [mas]
+    """
+    def value(frame, key):
+        try:
+            return float(frame.ext_hdr.get(key, frame.pri_hdr.get(key)))
+        except (TypeError, ValueError):
+            return np.nan
+    fsm = np.array([[value(frame, key) for key in ('FSMX', 'FSMY')] for frame in group])
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)  # all-NaN columns
+        return np.nanmedian(fsm, axis=0)
+
 def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.ecsv', field_matches=None, find_threshold=30, fwhm=7, mask_rad=1, 
                           comparison_threshold=50, search_rad=0.012, platescale_guess=21.8, platescale_tol=0.1, center_radius=0.9, 
                           frames_to_combine=False, find_distortion=False, fitorder=3, position_error=None, initial_dist_guess=None, 
                           pa_tolerance=0.1, keywords_to_split_dataset_by=None, pointing_tolerance=0.5, fsm_tolerance=5.,
                           match_radius=2., max_pointing_offset=10., northangle_tol=2., min_match_fraction=0.25, match_method='auto', min_matches=4,
-                          clip_sigma=5., clip_max_iterations=10, fit_pair_offsets=False):
+                          clip_sigma=5., clip_max_iterations=10, fit_pair_offsets=False, reference_group_index=None):
     """
     Perform the boresight calibration of a dataset.
     
@@ -1487,6 +1528,10 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
             instead of taking it from the matched positions; experimental, see compute_platescale_and_northangle. It depends on how well
             the image of one star models another (PSF changes across the field, noisy templates, neighbours) and its errors underestimate
             the true ones (Default: False)
+        reference_group_index (int, optional): Index, in input order, of the group (or frame, if frames are not combined) whose
+            corrected pointing is reported as the boresight. If None, the group with the smallest FSM offset is taken, the first
+            one if several pointings share it (see reference_group); with frames_to_combine = N > 1 a group can mix dither
+            positions, so its FSM offset is a median over them (Default: None)
 
     Returns:
         corgidrp.data.AstrometricCalibration: Astrometric Calibration data object containing image center coords in (RA,DEC), platescale, and north angle
@@ -1699,8 +1744,15 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
         distortion_coeffs = np.array(zero_dist)
         order = fitorder
 
-    # assume that the undithered image with original pointing position is the first frame in dataset
-    corr_pos_ra, corr_pos_dec = corrected_positions_boresight[0]
+    # the boresight is the corrected pointing of the undithered group
+    groups = grouped_datasets if len(grouped_datasets) > 0 else [corgidrp.data.Dataset([frame]) for frame in dataset]
+    if reference_group_index is None:
+        reference_index = reference_group(groups, fsm_tolerance=fsm_tolerance)
+    elif 0 <= reference_group_index < len(groups):
+        reference_index = int(reference_group_index)
+    else:
+        raise ValueError('reference_group_index {0} is outside the {1} groups'.format(reference_group_index, len(groups)))
+    corr_pos_ra, corr_pos_dec = corrected_positions_boresight[reference_index]
     astromcal_data = np.concatenate((np.array([corr_pos_ra, corr_pos_dec, avg_platescale, avg_northangle, avg_ra, avg_dec]), np.array(distortion_coeffs), np.array([order])), axis=0)
 
     astroms_dataset = corgidrp.data.Dataset(astroms)
@@ -1730,6 +1782,9 @@ def boresight_calibration(input_dataset, field_path='lmc_astrometric_reference.e
                     else "{0} of the {1} measured frames".format(len(propagated_mjds), len(catalog_mjds)))
         history_msg += ("; reference catalogue positions propagated with proper motions to the MJDSRT "
                         "of {0} (MJD {1})".format(measured, mjd_range))
+    reference_fsm = group_fsm(groups[reference_index])
+    history_msg += ("; boresight from group {0} of {1} (FSMX, FSMY = {2:.1f}, {3:.1f})"
+                    .format(reference_index + 1, len(groups), *reference_fsm))
     astrom_cal_dataset = corgidrp.data.Dataset([avg_cal])
     astrom_cal_dataset.update_after_processing_step(history_msg)
     ## history message should be added to the input dataset(?)
