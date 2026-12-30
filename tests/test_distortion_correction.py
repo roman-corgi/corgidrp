@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import os
 from corgidrp import data, mocks, astrom
+from corgidrp.l2b_to_l3 import crop
 from corgidrp.l3_to_l4 import distortion_correction
 
 def test_distortion_correction():
@@ -39,6 +40,14 @@ def test_distortion_correction():
         assert np.sum(np.isnan(frame.data)) == np.sum(np.isnan(ref_frame.data)) # to ensure no new bad pixels
         assert np.all(frame.dq == ref_frame.dq) # to ensure the bad pixel map didn't change
         assert np.nanmean(frame.err - ref_frame.err) == pytest.approx(0, abs=0.00005)
+
+    # An off-center crop should give the same correction away from interpolation boundaries.
+    crop_options = dict(sizexy=201, centerxy=(600, 500))
+    expected = crop(undistorted_dataset, **crop_options)[0]
+    actual = distortion_correction(crop(distortion_dataset, **crop_options), astrom_cal)[0]
+    interior = np.s_[..., 16:-16, 16:-16]
+    np.testing.assert_allclose(actual.data[interior], expected.data[interior], atol=1e-6)
+    np.testing.assert_allclose(actual.err[interior], expected.err[interior], atol=1e-6)
 
 
 def test_distortion_correction_pol():
