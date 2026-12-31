@@ -452,14 +452,7 @@ def em_gain_division(input_dataset):
     emgain_error = emgain_dataset.all_err
 
     for i in range(len(emgain_dataset)):
-        try: # use measured gain if available
-            emgain = emgain_dataset[i].ext_hdr["EMGAIN_M"]
-        except:
-            emgain = emgain_dataset[i].ext_hdr["EMGAIN_A"]
-            if emgain > 0: # use EM applied EM gain if available
-                emgain = emgain_dataset[i].ext_hdr["EMGAIN_A"]
-            else: # otherwise use commanded EM gain
-                emgain = emgain_dataset[i].ext_hdr["EMGAIN_C"]
+        emgain = emgain_dataset[i].em_gain
         emgain_cube[i] /= emgain
         emgain_error[i] /= emgain
 

@@ -264,38 +264,6 @@ def distortion_correction(input_dataset, astrom_calibration):
     return undistorted_dataset
 
 
-def _combine_spot_frames(frames, beam, k_sigma):
-    """
-    Clipped mean and variance of one group of satellite-spot frames.
-
-    Args:
-        frames (list of corgidrp.data.Image): Frames of one group.
-        beam (int or None): Polarimetric beam (first axis of the data) to use, or None for 2D data.
-        k_sigma (float): Clipping threshold passed to ``star_center.combine_satellite_spot_group``.
-
-    Returns:
-        tuple:
-            numpy.ndarray: Mean image.
-
-            numpy.ndarray: Variance of the mean image.
-    """
-    def select(array):
-        return array if beam is None else array[beam]
-
-    images = np.array([select(frame.data) for frame in frames])
-    bad_pixels = np.array([select(frame.dq) for frame in frames]) != 0
-    # The noise model works in electrons per frame; L3 data are in electrons per second.
-    exptime = np.array([float(frame.ext_hdr['EXPTIME']) if str(frame.ext_hdr.get('BUNIT', '')).endswith('/s')
-                        else 1.0 for frame in frames])
-    em_gain = np.array([star_center.em_gain_from_header(frame.ext_hdr) for frame in frames])
-    read_noise = np.array([float(frame.ext_hdr.get('RN', -999.)) for frame in frames])
-    if np.any(read_noise <= 0):
-        warnings.warn("RN missing from the header; the read-noise variance is set to 1 electron**2 per frame.")
-        # (RN / g)**2 = 1 electron**2 keeps the weights finite where the signal is zero.
-        read_noise = np.where(read_noise > 0, read_noise, np.maximum(em_gain, 1.0))
-    return star_center.combine_satellite_spot_group(images, bad_pixels, exptime, em_gain, read_noise, k_sigma)
-
-
 def find_star(input_dataset,
               star_coordinate_guess=None,
               thetaOffsetGuess=0,
@@ -334,43 +302,23 @@ def find_star(input_dataset,
     offset (spot-bearing) frames and ``img_ref`` is set to zeros (no background
     subtraction). No three-group structure is assumed or required.
 
-    With ``spot_fit_method="gaussian"`` (default), each group of frames is combined per
-    pixel with a clipped mean: frames with DQ set or a non-finite value are left out, and so
-    are frames more than ``spot_clip_sigma`` standard deviations from the group median, with
-    the standard deviation from the EMCCD noise model in
-    ``star_center.frame_variance_model``. This removes cosmic rays and flickering pixels that
-    the DQ array does not flag. The spot image is (mean(+) + mean(-))/2 - mean(no-offset),
-    with its variance propagated from the noise model. The noise model uses ``EXPTIME``, the
-    EM gain (``EMGAIN_M``, else ``EMGAIN_A`` if positive, else ``EMGAIN_C``) and the read noise
-    ``RN`` from the extension header; if ``RN`` is missing or not positive, a floor of one
-    electron squared per frame replaces the read-noise term. Each spot is then fitted with a
-    circular Gaussian weighted by the inverse variance (``star_center.fit_satellite_spot``),
-    and the star is the inverse-covariance-weighted mean of the midpoints of opposite spots
-    (``star_center.star_center_from_spot_fits``). Spots made noisy by a disk or a bright
-    background therefore count for little, and the midpoints do not depend on the spot
-    separation or the pattern angle.
-
-    With ``spot_fit_method="aperture"``, the previous estimator is used: the medians of the
-    frame groups, and a grid search for the position that maximises the flux summed in
-    apertures at the nominal spot positions. NaN pixels are left out of the sums.
+    With ``spot_fit_method="gaussian"`` (default), each group of frames is averaged with
+    outliers left out (``star_center.combine_satellite_spot_frames``), each spot is fitted with
+    a Gaussian weighted by the inverse variance, and the star is the weighted mean of the
+    midpoints of opposite spots (``star_center.star_center_from_gaussian_spot_fits``). With
+    ``"aperture"``, the star is the position that maximises the flux in apertures at the
+    nominal spot positions, measured on the medians of the frame groups.
 
     The star's (x, y) location is stored in each frame's extension header under
     ``STARLOCX`` and ``STARLOCY``, and its 1-sigma uncertainty per axis under ``STARLERR``
-    (the square root of the mean of the x and y variances, which does not change when
-    later steps rotate the image; -999 for the aperture method, which gives no uncertainty).
-    ``STARLERR`` includes photon, EM-gain and read noise, not pointing jitter between frames
-    or the noise correlation from ``distortion_correction``. For polarimetric data it is the
-    uncertainty of the star in the first beam; the uncertainty of the shift applied to the
-    second beam is written to HISTORY.
+    (-999 for the aperture method). ``STARLERR`` covers photon, EM-gain and read noise only. It
+    is a lower limit, because pointing jitter between frames is not included.
 
     In case of polarimetric data, the star location is estimated on the first slice and
     the second slice is aligned on it. POL 0 and POL 45 are processed independantly
 
     You can replace many of the default settings for by adjusting the satellite_spot_parameters
     dictionary. You only need to replace the parameters of interest and the rest will stay as defaults.
-
-    The Gaussian fit uses ``spotSepPix``, ``probeRotVecDeg`` and ``roiRadiusPix`` of the
-    ``offset`` section; ``roiRadiusPix`` rounded up is the half-width of the fitting box.
 
     satellite_spot_parameters of the form:
          offset : dict
@@ -380,22 +328,23 @@ def find_star(input_dataset,
                     Expected (model-based) separation of the satellite spots from the star.
                     Units: pixels.
                 roiRadiusPix : float
-                    Radius of the region of interest around each satellite spot.
+                    Radius of the region of interest around each satellite spot. For the Gaussian method,
+                    rounded up, the half-width of the fitting box.
                     Units: pixels.
                 probeRotVecDeg : array_like
                     Angles (degrees CCW from x-axis) specifying the position of satellite spot pairs.
                 nSubpixels : int
-                    Number of subpixels across for calculating region-of-interest mask edges.
+                    Number of subpixels across for calculating region-of-interest mask edges. Aperture method only.
                 nSteps : int
-                    Number of points in grid search along each direction.
+                    Number of points in grid search along each direction. Aperture method only.
                 stepSize : float
-                    Step size for the grid search.
+                    Step size for the grid search. Aperture method only.
                     Units: pixels.
                 nIter : int
-                    Number of iterations refining the radial separation.
+                    Number of iterations refining the radial separation. Aperture method only.
 
             separation : dict
-                Parameters for estimating the separation of satellite spots from the star:
+                Parameters for estimating the separation of satellite spots from the star. Aperture method only:
 
                 spotSepPix : float
                     Expected separation between star and satellite spots.
@@ -586,16 +535,19 @@ def find_star(input_dataset,
 
             if spot_fit_method == "gaussian":
                 if subtract_no_offset_frames:
-                    positive_image, positive_variance = _combine_spot_frames(offset_frames[:n_per_group], beam, spot_clip_sigma)
-                    negative_image, negative_variance = _combine_spot_frames(offset_frames[n_per_group:], beam, spot_clip_sigma)
-                    reference_image, reference_variance = _combine_spot_frames(no_offset_frames, beam, spot_clip_sigma)
+                    positive_image, positive_variance = star_center.combine_satellite_spot_frames(
+                        offset_frames[:n_per_group], beam, spot_clip_sigma)
+                    negative_image, negative_variance = star_center.combine_satellite_spot_frames(
+                        offset_frames[n_per_group:], beam, spot_clip_sigma)
+                    reference_image, reference_variance = star_center.combine_satellite_spot_frames(
+                        no_offset_frames, beam, spot_clip_sigma)
                     spot_image = (positive_image + negative_image) / 2 - reference_image
                     spot_variance = (positive_variance + negative_variance) / 4 + reference_variance
                 else:
                     # Without the group structure the +/- probe frames are pooled, and they
                     # differ by more than the noise near bright speckles, so no clipping.
-                    spot_image, spot_variance = _combine_spot_frames(offset_frames, beam, np.inf)
-                star_xy, star_covariance, spots_xy, _ = star_center.star_center_from_spot_fits(
+                    spot_image, spot_variance = star_center.combine_satellite_spot_frames(offset_frames, beam, np.inf)
+                star_xy, star_covariance, spots_xy, _ = star_center.star_center_from_gaussian_spot_fits(
                     spot_image, spot_variance, guess, thetaOffsetGuess, tuningParamDict['offset'])
                 # The mean of the two variances does not change when later steps rotate the image.
                 star_err = float(np.sqrt(np.trace(star_covariance) / 2))

@@ -451,7 +451,7 @@ def test_find_star_invalid_spot_fit_method():
     assert star_err == -999.
 
 
-def test_star_center_from_spot_fits_missing_pair():
+def test_star_center_from_gaussian_spot_fits_missing_pair():
     """
     A pair with a spot missing is left out with a warning and the star comes from the other
     pair; with no spot at all, a ValueError is raised instead of a position fitted to noise.
@@ -468,30 +468,39 @@ def test_star_center_from_spot_fits_missing_pair():
     image = noise + sum(30 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 2) for x, y in spots)
 
     with pytest.warns(UserWarning, match="pair at 90 deg left out"):
-        star_xy, _, spots_xy, _ = star_center.star_center_from_spot_fits(image, variance, (50, 50), 0, parameters)
+        star_xy, _, spots_xy, _ = star_center.star_center_from_gaussian_spot_fits(image, variance, (50, 50), 0, parameters)
     assert len(spots_xy) == 2
     assert np.allclose(star_xy, star, atol=0.1)
 
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="No satellite spot pair"):
-        star_center.star_center_from_spot_fits(noise, variance, (50, 50), 0, parameters)
+        star_center.star_center_from_gaussian_spot_fits(noise, variance, (50, 50), 0, parameters)
 
 
-def test_combine_satellite_spot_group():
+def _spot_frames(images, exptime=10.0, em_gain=100.0, read_noise=120.0):
+    """L3 Images in photoelectron/s with the header keywords the noise model uses."""
+    frames = []
+    for image in images:
+        prihdr, exthdr, errhdr, dqhdr = mocks.create_default_L3_headers()
+        exthdr['EXPTIME'], exthdr['EMGAIN_C'], exthdr['RN'] = exptime, em_gain, read_noise
+        frames.append(data.Image(image.copy(), pri_hdr=prihdr, ext_hdr=exthdr, err_hdr=errhdr, dq_hdr=dqhdr))
+    return frames
+
+
+def test_combine_satellite_spot_frames():
     """
     The clipped mean leaves out a frame far from the group median and frames flagged in DQ,
     and its variance is the noise-model variance divided by the number of frames kept.
     """
     n_frames, exptime, em_gain, read_noise = 5, 10.0, 100.0, 120.0
     images = np.full((n_frames, 8, 8), 50.0)
-    bad_pixels = np.zeros(images.shape, dtype=bool)
     images[2, 3, 3] += 1e4
-    bad_pixels[0, 5, 5] = True
     images[0, 5, 5] = -1e4
-    bad_pixels[:, 1, 1] = True
+    frames = _spot_frames(images, exptime, em_gain, read_noise)
+    frames[0].dq[5, 5] = 4
+    for frame in frames:
+        frame.dq[1, 1] = 4
 
-    mean, variance = star_center.combine_satellite_spot_group(
-        images, bad_pixels, np.full(n_frames, exptime), np.full(n_frames, em_gain),
-        np.full(n_frames, read_noise))
+    mean, variance = star_center.combine_satellite_spot_frames(frames)
 
     frame_variance = star_center.frame_variance_model(50.0, exptime, em_gain, read_noise)
     assert np.isclose(frame_variance, ((2 - 1 / em_gain) * 500 + (read_noise / em_gain) ** 2) / exptime ** 2)
@@ -502,7 +511,26 @@ def test_combine_satellite_spot_group():
     assert np.isclose(variance[0, 0], frame_variance / n_frames)
 
 
-def test_fit_satellite_spot_uncertainty():
+def test_combine_satellite_spot_frames_with_varying_brightness():
+    """
+    Brightness changes between frames that exceed the noise model many times are not clipped,
+    while a cosmic ray in one frame still is.
+    """
+    brightness = np.array([0.8, 0.9, 1.0, 1.1, 1.2])
+    images = 1e4 * brightness[:, None, None] * np.ones((5, 8, 8))
+    images[2, 3, 3] += 1e5
+    noise = np.sqrt(star_center.frame_variance_model(1e4, 10.0, 100.0, 120.0))
+    assert 1e3 > 20 * noise
+
+    mean, _ = star_center.combine_satellite_spot_frames(_spot_frames(images))
+
+    cosmic_ray = np.zeros(mean.shape, dtype=bool)
+    cosmic_ray[3, 3] = True
+    assert np.allclose(mean[~cosmic_ray], 1e4)
+    assert np.isclose(mean[3, 3], 1e4 * np.delete(brightness, 2).mean())
+
+
+def test_fit_gaussian_to_satellite_spot_uncertainty():
     """
     The Gaussian fit recovers the spot position without bias, and its covariance matches the
     scatter of the positions over noise realisations.
@@ -516,7 +544,7 @@ def test_fit_satellite_spot_uncertainty():
     offsets, pulls = [], []
     for _ in range(300):
         image = model + rng.normal(size=model.shape) * np.sqrt(variance)
-        xy, covariance = star_center.fit_satellite_spot(image, variance, 14.0, 16.0, box_half_width=5)
+        xy, covariance = star_center.fit_gaussian_to_satellite_spot(image, variance, 14.0, 16.0, box_half_width=5)
         offsets.append(xy - true_xy)
         pulls.append((xy - true_xy) / np.sqrt(np.diag(covariance)))
     offsets, pulls = np.array(offsets), np.array(pulls)
@@ -525,7 +553,7 @@ def test_fit_satellite_spot_uncertainty():
     assert np.all(np.abs(pulls.std(axis=0) - 1) < 0.15)
 
 
-def test_star_center_from_spot_fits_weights():
+def test_star_center_from_gaussian_spot_fits_weights():
     """
     The star is the inverse-covariance-weighted mean of the pair midpoints, so a pair with a
     much larger variance hardly moves it even when its midpoint is off.
@@ -541,7 +569,7 @@ def test_star_center_from_spot_fits_weights():
     variance[yy < star[1] - separation / 2] = 1e2
 
     parameters = {"spotSepPix": separation, "roiRadiusPix": 4.5, "probeRotVecDeg": [0, 90]}
-    star_xy, star_covariance, spots_xy, spot_covariances = star_center.star_center_from_spot_fits(
+    star_xy, star_covariance, spots_xy, spot_covariances = star_center.star_center_from_gaussian_spot_fits(
         image, variance, (50, 50), 0, parameters)
 
     # An unweighted mean of the midpoints would be 0.25 pixels off.
