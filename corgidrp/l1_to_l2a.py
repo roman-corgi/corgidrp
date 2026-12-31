@@ -175,7 +175,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                        platescale=0.0218, pol_beams_sep_diam=7.5, 
                        pol_beams_alignment_angle_wp1=0, pol_beams_alignment_angle_wp2=45, coronagraph_iwa_radius=None,
                        median_filter_mode=0, cosm_thresh=0.95, 
-                       median_filter_size=(10,10), median_filter_histogram_nbins=21):
+                       median_filter_size=(10,10), median_filter_histogram_nbins=21,
+                       skip_source_sat=False):
     """
     Detects cosmic rays in a given dataset. Updates the DQ to reflect the pixels that are affected.
 
@@ -257,7 +258,16 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
         median_filter_histogram_nbins (int):
             Number of bins to use when making a histogram of the input frame minus the median-filtered frame to determine where the first local minimum above the background peak is. That local minimum 
             is then used as a threshold above which to flag cosmic rays when median_filter_mode > 0.
-            
+        skip_source_sat (bool):
+            If True, the pixels that the source itself saturates are not searched for cosmic rays.  Meant for frames in which the source 
+            saturates part of the detector, such as the long exposures of the pupil images used to calibrate the nonlinearity, where the default 
+            flags a box of pixels around every saturated pixel of the pupil.  The frames with the same commanded EM gain are taken to view the 
+            same scene, so that the level of a pixel is proportional to the exposure time.  The count rate of each pixel is measured from the 
+            frames in which it is not saturated, and a saturated pixel is taken to be saturated by the source if that rate puts it above the 
+            plateau threshold (plat_thresh times the full-well capacity) in the frame, or if it is saturated in every frame: a cosmic ray raises 
+            a pixel in one frame, the source in all of them.  Such a pixel keeps its saturation flag, but no cosmic plateau, box or tail is 
+            flagged from it.  A frame with no other frame at its commanded EM gain is searched as usual.  Intended for median_filter_mode = 0.  
+            Defaults to False.
 
 
     Returns:
@@ -337,6 +347,36 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
     # threshold the frame to catch any values above sat_fwc --> this is
     # mask 1
     m1 = (crmasked_cube >= sat_fwcs_array) * sat_dqval
+    # Pixels saturated by the source: saturated pixels whose count rate, measured from the frames
+    # with the same commanded EM gain in which they are not saturated, puts them above the plateau
+    # threshold in this frame.  They keep their saturation flag (mask 1), and they are hidden from
+    # the cosmic ray search (mask 2) below.
+    source_sat = None
+    if skip_source_sat:
+        sat_cube = m1 > 0
+        source_sat = np.zeros(sat_cube.shape, dtype=bool)
+        cmd_gains = [frame.ext_hdr['EMGAIN_C'] for frame in crmasked_dataset.frames]
+        exptimes = np.array([frame.ext_hdr['EXPTIME'] for frame in crmasked_dataset.frames], dtype=float)
+        for cmd_gain in set(cmd_gains):
+            gain_inds = [i for i, gain in enumerate(cmd_gains) if gain == cmd_gain]
+            if len(gain_inds) < 2: # one frame cannot tell the source from a cosmic ray
+                continue
+            any_sat = np.any(sat_cube[gain_inds], axis=0)
+            if not any_sat.any():
+                continue
+            # only the pixels saturated in at least one of these frames are needed
+            levels = np.array([crmasked_cube[i][any_sat] for i in gain_inds])
+            unsat = ~np.array([sat_cube[i][any_sat] for i in gain_inds])
+            time_unsat = np.sum(unsat * exptimes[gain_inds][:, np.newaxis], axis=0)
+            # a pixel saturated in every frame has no rate to go by: it is saturated by the source
+            rate = np.divide(np.sum(levels * unsat, axis=0), time_unsat,
+                             out=np.full(levels.shape[1], np.inf), where=time_unsat > 0)
+            for i in gain_inds:
+                plat_level = plat_thresh * sat_fwcs[i] / sat_thresh # sat_fwcs are already multiplied by sat_thresh
+                source_pixels = np.zeros(any_sat.shape, dtype=bool)
+                source_pixels[any_sat] = rate * exptimes[i] >= plat_level
+                source_sat[i] = sat_cube[i] & source_pixels
+        del sat_cube
     # Mask 2:  captures cosmic rays.  If EM gain is 1, no cosmic tails made since
     # those are only made in gain register.
     # Do a for loop since it's calling a for loop in the sub-routine anyway
@@ -434,6 +474,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
             
         # apply mask to the data used for cosmic ray flagging
         flag_cr_input = crmasked_cube[i,:,:] * iwa_mask
+        if source_sat is not None:
+            flag_cr_input = np.where(source_sat[i], 0, flag_cr_input)
 
         # establish cosmic ray threshold (which may be different from saturation threshold)
         cosm_sat_fwc = calc_sat_fwc(np.array([emgain]),np.array([fwcpp_dn_arr[0]]),np.array([fwcem_dn_arr[0]]),cosm_thresh)[0]
@@ -545,6 +587,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
     history_msg = ("Cosmic ray mask created with median_filter_mode = {0}. "
                    "Used detector parameters from {1}"
                    "with hash {2}").format(median_filter_mode, detector_params.filename, detector_params.get_hash())
+    if skip_source_sat:
+        history_msg += ". Pixels saturated by the source were not searched for cosmic rays"
 
     # update the output dataset with this new dark subtracted data and update the history
     crmasked_dataset.update_after_processing_step(history_msg, new_all_dq=new_all_dq)

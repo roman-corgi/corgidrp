@@ -1193,7 +1193,70 @@ def test_cosm_thresh():
     # all others caught
     assert (np.array_equal(dataset_masked1[0].dq[6:, :6], check_mask[6:, :6]))
 
+def test_skip_source_sat():
+    '''With skip_source_sat, the pixels that the source saturates keep their saturation flag, and no cosmic ray 
+    box is flagged around them: their count rate in the frames with the same commanded EM gain puts them near 
+    saturation.  A pixel saturated in one frame only is still flagged as a cosmic ray.'''
+    sat_dq = 32
+    cr_dq = 128
+    fwc_dn = fwc/kgain # EM gain of 1: the pixel full well saturates first
+    source = np.zeros((20,20), dtype=bool)
+    source[5:7, 5:7] = True
+    cosmic = np.zeros((20,20), dtype=bool)
+    cosmic[15, 12:14] = True
+    frames = []
+    for i in range(5):
+        image = np.zeros((20,20), dtype=float)
+        prihdr, exthdr = mocks.create_default_L1_headers()
+        if i < 4:
+            # source: a bright patch whose brightest pixels saturate in the long exposures (frames 0 to 2), 
+            # but not in an exposure half as long (frame 3)
+            exthdr['EMGAIN_C'] = 1.0
+            exthdr['EXPTIME'] = 20.0 if i < 3 else 10.0
+            image[4:8, 4:8] = 0.9*fwc_dn*exthdr['EXPTIME']/20.0
+            image[source] = min(fwc_dn, 1.1*fwc_dn*exthdr['EXPTIME']/20.0)
+            if i == 1: # cosmic ray: saturated pixels in one frame only, far from the source
+                image[cosmic] = fwc_dn
+        else:
+            # the only frame at its EM gain, where the EM register saturates first: nothing tells the 
+            # source from a cosmic ray
+            exthdr['EMGAIN_C'] = 10.0
+            exthdr['EXPTIME'] = 20.0
+            image[4:8, 4:8] = 0.9*fwcem/kgain
+            image[source] = fwcem/kgain
+        frames.append(data.Image(image, pri_hdr=prihdr, ext_hdr=exthdr))
+    dataset = data.Dataset(frames)
+    kwargs = {'sat_thresh': 0.99, 'plat_thresh': 0.85, 'cosm_filter': 1, 'cosm_box': 2, 'cosm_tail': 0}
+
+    # default: every saturated pixel starts a cosmic ray, so pixels around the source are flagged too
+    dataset_default = detect_cosmic_rays(dataset, detector_params, k_gain, **kwargs)
+    for i, frame in enumerate(dataset_default):
+        if i == 3: # nothing saturated in the short exposure
+            assert not np.any(frame.dq)
+        else:
+            assert np.all(frame.dq[source] & sat_dq)
+            assert np.any(frame.dq[~source] & cr_dq)
+    assert np.all(dataset_default[1].dq[cosmic] & cr_dq)
+
+    dataset_skip = detect_cosmic_rays(dataset, detector_params, k_gain, skip_source_sat=True, **kwargs)
+    for i, frame in enumerate(dataset_skip):
+        # the saturation flags are the same as by default
+        assert np.array_equal(frame.dq & sat_dq, dataset_default[i].dq & sat_dq)
+        if i == 4:
+            # a frame alone at its EM gain: flagged as by default
+            assert np.array_equal(frame.dq, dataset_default[i].dq)
+            assert np.any(frame.dq[~source] & cr_dq)
+        else:
+            # nothing is flagged as a cosmic ray on or around the source
+            assert not np.any(frame.dq[:11] & cr_dq)
+    # the cosmic ray is flagged as by default, with its box
+    assert np.array_equal(dataset_skip[1].dq[11:], dataset_default[1].dq[11:])
+    assert np.all(dataset_skip[1].dq[cosmic] & cr_dq)
+    for i in [0, 2, 3]:
+        assert not np.any(dataset_skip[i].dq & cr_dq)
+
 if __name__ == "__main__":
+    test_skip_source_sat()
     test_median_filter_mode()
     test_cosm_tail_auto()
     test_cosm_thresh()
