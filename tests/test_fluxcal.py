@@ -188,12 +188,23 @@ def test_fluxcal_file():
     """
     fluxcal_factor = 2e-12
     fluxcal_factor_error = 1e-14
+    
+    #special case for nd filter cal
+    fluxcal_fac_input = FluxcalFactor(fluxcal_factor, err = fluxcal_factor_error, input_dataset = dataset)
+    assert fluxcal_fac_input.filter == '3C'
+    assert fluxcal_fac_input.fluxcal_fac == fluxcal_factor
+    assert fluxcal_fac_input.fluxcal_err == fluxcal_factor_error
+    assert fluxcal_fac_input.filename.endswith("_abf_cal.fits")
+    assert fluxcal_fac_input.ext_hdr["BUNIT"] == 'erg/(s * cm^2 * AA)/(photoelectron/s)'
+    
+    exthd["BUNIT"] = 'erg/(s * cm^2 * AA)/(photoelectron/s)'
     fluxcal_fac = FluxcalFactor(fluxcal_factor, err = fluxcal_factor_error, pri_hdr = prhd, ext_hdr = exthd, input_dataset = dataset)
     assert fluxcal_fac.filter == '3C'
     assert fluxcal_fac.fluxcal_fac == fluxcal_factor
     assert fluxcal_fac.fluxcal_err == fluxcal_factor_error
     assert(fluxcal_fac.filename.endswith("_abf_cal.fits"))
-    
+    assert fluxcal_fac.ext_hdr["BUNIT"] == exthd["BUNIT"]
+
     calibdir = os.path.join(os.path.dirname(__file__), "testcalib")
     filename = fluxcal_fac.filename
     if not os.path.exists(calibdir):
@@ -207,16 +218,7 @@ def test_fluxcal_file():
     # use isclose to deal with comparing 64 bit to 32 bit data
     assert np.isclose(fluxcal_fac_file.fluxcal_fac, fluxcal_factor, rtol=1e-6)
     assert np.isclose(fluxcal_fac_file.fluxcal_err, fluxcal_factor_error, rtol=1e-6)
-    # JM: I moved this out of the fluxcal class and into fluxcal.py because, depending on the method you use to 
-    # make the fluxcal factor, the BUNIT will vary. Doing a mock without running fluxcal methods won't update BUNIT
-    #assert fluxcal_fac_file.ext_hdr["BUNIT"] == 'erg/(s * cm^2 * AA)/(electron/s)'
-
-
-
-
-
-
-
+    assert fluxcal_fac_file.ext_hdr["BUNIT"] == 'erg/(s * cm^2 * AA)/(photoelectron/s)'
 
 
 def _setup_vap_logger(test_name):
@@ -255,6 +257,7 @@ def test_convert_spec_to_flux_basic():
     image.hdu_list['SPEC'].header['CTCOR'] = True  # Core throughput correction already applied
     dataset = Dataset([image])
     fluxcal_factor = make_mock_fluxcal_factor(2.0, err=0.2)
+    assert fluxcal_factor.ext_hdr['BUNIT'] == 'erg/(s * cm^2 * AA)/(photoelectron/s)'
 
     calibrated = l4_to_tda.convert_spec_to_flux(dataset, fluxcal_factor)
     frame = calibrated[0]
@@ -609,8 +612,11 @@ def test_abs_fluxcal():
     assert flux_err_gauss == pytest.approx(error_gauss, rel = 0.05)
     #test the generation of the flux cal factors cal file
     dataset = Dataset([flux_image])
+    fluxcal_factor_unit = fluxcal.calibrate_fluxcal_aper(dataset, flux_or_irr = 'irr', phot_kwargs=None)
+    assert fluxcal_factor_unit.ext_hdr['BUNIT'] == "erg/(s * cm^2)/(photoelectron/s)"
     fluxcal_factor = fluxcal.calibrate_fluxcal_aper(dataset, flux_or_irr = 'flux', phot_kwargs=None)
     assert fluxcal_factor.filter == '3C'
+    assert fluxcal_factor.ext_hdr['BUNIT'] == "erg/(s * cm^2 * AA)/(photoelectron/s)"
     # band_flux/200 was the input calibration factor cal_factor of the
     # simulated mock image "alpha_lyr_stis_012.fits"
     test_result = fluxcal_factor.fluxcal_fac == pytest.approx(cal_factor, rel=rel_tol_flux)

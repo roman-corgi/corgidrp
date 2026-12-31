@@ -1,7 +1,5 @@
 import numpy as np
-import astropy.units as u
 import astropy.wcs as wcs
-from astropy.coordinates import SkyCoord
 from corgidrp.spec import read_cent_wave
 from corgidrp import data
 from corgidrp import check
@@ -25,9 +23,10 @@ def _cd_matrix(platescale, northangle):
     return pc * (platescale * 0.001) / 3600.
 
 
-def _tan_wcs(cdmatrix, crpix, crval):
+def _cd_to_wcs(cdmatrix, crpix, crval):
     """
-    TAN WCS with the given CD matrix, reference pixel and reference coordinate.
+    Build a WCS (tangent-plane projection, RA---TAN/DEC--TAN) from a CD matrix, a reference pixel and the sky
+    coordinate at that pixel.
 
     Args:
         cdmatrix (np.ndarray): 2x2 CD matrix [deg/pixel]
@@ -35,7 +34,7 @@ def _tan_wcs(cdmatrix, crpix, crval):
         crval (array-like): RA and Dec at the reference pixel [deg]
 
     Returns:
-        astropy.wcs.WCS: The WCS
+        astropy.wcs.WCS: WCS that maps detector pixels to RA and Dec
     """
     w = wcs.WCS(naxis=2)
     w.wcs.ctype = ['RA---TAN', 'DEC--TAN']
@@ -45,7 +44,7 @@ def _tan_wcs(cdmatrix, crpix, crval):
     return w
 
 
-def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_offset=True):
+def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_offset=True, boresight_offset_frame="instrument"):
     """
     
     Create the WCS headers for the dataset.
@@ -53,10 +52,13 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
     The boresight offset of the AstrometricCalibration (`avg_offset`) is the on-sky offset, east and north,
     from the commanded pointing (RA/DEC) to the calibration's reference pixel, measured at the orientation of the
     calibration. The reference pixel is the 0-based detector pixel REFPIX_X/REFPIX_Y of the calibration, or 0-based
-    (511, 511) (1-based (512, 512)) for calibrations made before these keywords existed.
-    The misalignment it describes is fixed to the instrument, so it is converted into a detector vector with the
-    orientation of the calibration and back into an on-sky offset with the orientation of each frame. CRVAL is
-    then the sky position of the reference pixel CRPIX for that frame, for any roll and declination.
+    (511, 511) (1-based (512, 512)) for calibrations made before these keywords existed. It is only a reporting
+    convention: the offset is first carried over to the detector center, so the WCS does not depend on it.
+    `boresight_offset_frame` sets how the offset of the detector center carries over to a frame at another roll. With
+    "instrument" the misalignment is fixed to the instrument: the offset is converted into a detector vector with the
+    orientation of the calibration and back into an on-sky offset with the orientation of each frame, so it turns on
+    the sky with the roll. With "sky" the same east and north offset applies at every roll. Both agree at the roll of
+    the calibration. CRVAL is the sky position of the reference pixel CRPIX for that frame, for any declination.
 
     The offset is measured on the calibration visit. Pointing errors that differ from visit to visit add to it, so
     on other visits it may describe the pointing no better than the commanded position does; with
@@ -69,10 +71,16 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
         offset (optional, tuple(float, float)): x and y offset in units of pixel between the dataset and WCS center (for spectroscopy or other optics offset from imaging mode)
         apply_boresight_offset (bool, optional): Apply the boresight offset of the calibration (default: True). If False,
             the commanded pointing (RA/DEC) is placed at the detector center.
+        boresight_offset_frame (str, optional): "instrument" (default) if the boresight offset is fixed to the detector and
+            turns on the sky with the roll, "sky" if it keeps its east and north components at every roll. Not used with
+            `apply_boresight_offset=False`.
 
     Returns:
         corgidrp.data.Dataset: a version of the input dataset with the WCS headers added
     """
+    if boresight_offset_frame not in ("instrument", "sky"):
+        raise ValueError('boresight_offset_frame must be "instrument" or "sky", not {0!r}'.format(boresight_offset_frame))
+
     updated_dataset = input_dataset.copy()
 
     northangle = astrom_calibration.northangle
@@ -80,12 +88,7 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
     pa_aper_deg_astrom = astrom_calibration.pri_hdr['PA_APER'] 
     ra_offset, dec_offset = astrom_calibration.avg_offset
 
-    # detector vector [pixel] from where the commanded pointing lands to the reference pixel,
-    # taken from the on-sky offset with the orientation of the calibration
-    cal_wcs = _tan_wcs(_cd_matrix(platescale, northangle), [0., 0.], [0., 0.])
-    origin = SkyCoord(0., 0., unit='deg')
-    center_on_sky = origin.spherical_offsets_by(ra_offset * u.deg, dec_offset * u.deg)
-    boresight_pix = np.array(cal_wcs.world_to_pixel(center_on_sky)) - np.array(cal_wcs.world_to_pixel(origin))
+    cal_cdmatrix = _cd_matrix(platescale, northangle)
 
     # create wcs for each image in the dataset
     for image in updated_dataset:
@@ -95,17 +98,15 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
         center_pixel = [(image_x-1) // 2, (image_y-1) // 2]
         # 1-based pixel of the detector center (512 for 1024 pixels)
         detector_center = np.array([image_x // 2, image_y // 2], dtype=float)
-        # 1-based pixel at which the calibration measured the boresight: its REFPIX_X/REFPIX_Y plus one, or the detector
-        # center for calibrations that do not record it
-        if astrom_calibration.reference_pixel is None:
-            reference_pixel = detector_center.copy()
-        else:
-            reference_pixel = astrom_calibration.reference_pixel + 1.
+        # detector vector [pixel] from the detector center to the pixel at which the calibration reports the boresight, its
+        # 0-based REFPIX_X/REFPIX_Y; zero for calibrations that do not record it
+        reference_from_center = np.zeros(2)
+        if astrom_calibration.reference_pixel is not None:
+            reference_from_center = astrom_calibration.reference_pixel + 1. - detector_center
         if offset is not None:
             center_pixel[0] += offset[0]
             center_pixel[1] += offset[1]
             detector_center += np.array(offset, dtype=float)
-            reference_pixel += np.array(offset, dtype=float)
         target_ra, target_dec = image.pri_hdr['RA'], image.pri_hdr['DEC']
         pa_aper_deg = image.pri_hdr['PA_APER']
         #roll_offset_deg = pa_aper_deg - pa_aper_deg_astrom  #Define a roll offset using the pa_aper for the image frame and astrom cal frame
@@ -115,9 +116,15 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
         # plus the change in PA_APER; checked on data taken at other rolls, where the opposite sign rotates the stars
         cdmatrix = _cd_matrix(platescale, northangle + roll_offset_deg)
 
-        # the commanded pointing lands boresight_pix away from the reference pixel; CRVAL is the sky position of CRPIX
-        pointing_pixel = reference_pixel - boresight_pix if apply_boresight_offset else detector_center
-        frame_wcs = _tan_wcs(cdmatrix, pointing_pixel, [target_ra, target_dec])
+        boresight_pix = np.zeros(2)
+        if apply_boresight_offset:
+            # detector vector [pixel] from where the commanded pointing landed in the calibration to the detector center
+            boresight_pix = np.linalg.solve(cal_cdmatrix, [ra_offset, dec_offset]) - reference_from_center
+            if boresight_offset_frame == "sky":
+                boresight_pix = np.linalg.solve(cdmatrix, cal_cdmatrix @ boresight_pix)
+
+        # the commanded pointing lands at the detector center minus boresight_pix; CRVAL is the sky position of CRPIX
+        frame_wcs = _cd_to_wcs(cdmatrix, detector_center - boresight_pix, [target_ra, target_dec])
         corrected_ra, corrected_dec = frame_wcs.wcs_pix2world([center_pixel], 1)[0]
 
         # create dictionary with wcs information
@@ -148,7 +155,12 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
             image.ext_hdr[key] = value
 
     # update the dataset with new header entries an dhistory message
-    history_msg = 'WCS created' if apply_boresight_offset else 'WCS created without the boresight offset'
+    if not apply_boresight_offset:
+        history_msg = 'WCS created without the boresight offset'
+    elif boresight_offset_frame == "sky":
+        history_msg = 'WCS created with the boresight offset fixed on the sky'
+    else:
+        history_msg = 'WCS created'
 
     updated_dataset.update_after_processing_step(history_msg)
 

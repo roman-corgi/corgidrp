@@ -46,7 +46,7 @@ def test_nd_filter_e2e(e2edata_path, e2eoutput_path):
     attenuated_flux = true_flux_bright / (10 ** od_truth)
 
     fsm_positions = [(0.0, 0.0),                     
-                     (1.0, -1.0)]                   
+                     (5.0, -5.0)]                   
 
     bright_frames = []
     for fsm_x, fsm_y in fsm_positions:
@@ -56,6 +56,7 @@ def test_nd_filter_e2e(e2edata_path, e2eoutput_path):
         # Changes to test Band 3F
         frame.ext_hdr['CFAMNAME']= cfam_name
         bright_frames.append(frame)
+        time.sleep(1)
 
     # 3. Create output directory structure
     main_output_dir = os.path.join(e2eoutput_path, "nd_filter_cal_band3_e2e")
@@ -72,7 +73,6 @@ def test_nd_filter_e2e(e2edata_path, e2eoutput_path):
     for frame in all_frames:
         frame.save(input_data_dir)
         filelist.append(frame.filepath)
-
     # 4. Run the walker
     # Remove old NDF cal files first
     for old_file in glob.glob(os.path.join(main_output_dir, "*ndf_cal.fits")):
