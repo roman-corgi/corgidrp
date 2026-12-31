@@ -12,7 +12,7 @@ FITS HDU Structure
 ------------------
 
 Image HDU 1D array: (c); c is an array of calibration measurements of the following lengths: (boresight: length 2 (RA, DEC), 
-plate scale: length 1 (float), north angle: length 1 (float), average offset: length 2 (floats) of average boresight offset in RA/DEC [deg],
+plate scale: length 1 (float), north angle: length 1 (float) at the PA_APER of the primary header, average offset: length 2 (floats) of the on-sky boresight offset (east, north) [deg] at the reference pointing,
 distortion coeffs: length dependent on order of polynomial fit but the last value should be an int describing the polynomial order).
 Image HDU 3D array for (frames,row,col):  (f=varies with number of input images, r=varies with CFAM, c=varies with CFAM) 
 ERR HDU array: (1,c)
@@ -123,7 +123,7 @@ Primary Header (HDU 0)
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
 | PA_V3      | float      | -999.0                         | Observatory position angle                                                                                               |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
-| PA_APER    | float      | -999.0                         | Position angle in the CGI aperture                                                                                       |
+| PA_APER    | float      | -999.0                         | PA_APER of the reference group, to which the north angle refers                                                          |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
 | RA_BORE    | float      | 0                              | Boresight RA                                                                                                             |
 +------------+------------+--------------------------------+--------------------------------------------------------------------------------------------------------------------------+
