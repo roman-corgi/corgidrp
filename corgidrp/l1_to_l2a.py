@@ -348,22 +348,22 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
         if i in oversat_frames:
             continue
         try: # use measured gain if available
-            emgain = frame.ext_hdr['EMGAIN_M']
+            emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_M']
         except:
-            if frame.ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
-                emgain = frame.ext_hdr['EMGAIN_A']
+            if crmasked_dataset.frames[i].ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
+                emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_A']
             else: # otherwise use commanded EM gain
-                emgain = frame.ext_hdr['EMGAIN_C']
+                emgain = crmasked_dataset.frames[i].ext_hdr['EMGAIN_C']
         if cosm_tail == 'auto':
-            cosm_tail = int(np.round(emgain * cosm_tail_auto_factor)) 
+            cosm_tail_i = int(np.round(emgain * cosm_tail_auto_factor)) 
+        else:
+            cosm_tail_i = cosm_tail
         if emgain == 1:
             cosm_tail_i = 0
             # warn user of potential overriding of cosm_tail choice in EM gain = 1 case
             if cosm_tail != 0 and not print_once_done:
                 print("cosm_tail set to 0 for at least frame since cosmic tails only occur for EM gain > 1.")
                 print_once_done = True
-        else:
-            cosm_tail_i = cosm_tail
 
         curr_frame = crmasked_dataset.frames[i]
         arrtype = curr_frame.ext_hdr['ARRTYPE']
@@ -446,7 +446,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 image_data = flag_cr_input
             med_mask = median_filter(image_data, size=median_filter_size)
             diff = image_data - med_mask
-            Icount, IbinEdges = np.histogram(diff, bins=int(median_filter_histogram_nbins))
+            Icount, IbinEdges = np.histogram(diff, bins=int(min(median_filter_histogram_nbins, np.unique(diff).size)))
 
             # find the minima in the histogram
             bV = np.logical_and(Icount[1:-1] <= Icount[:-2],
@@ -483,21 +483,22 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 # First, make a labeled array, where each cosmic ray is numbered and that number is assigned 
                 # as the value for every pixel in that cosmic ray
                 labeled_ar, num_cr = label((m2[i] >= cr_dqval))
-                for j in range(1, np.nanmax(labeled_ar)+1):
+                for j in range(1, num_cr+1):
                     CR_j_inds = np.where(labeled_ar == j)
-                    # Then add a tail at the bottom-right pixel of the CR:
-                    br_row, br_col = CR_j_inds[0][-1], CR_j_inds[1][-1] + 1
-                    if mode == 'full':
-                        # compute flattened index for (br_row, br_col)
-                        mask_rav = m2[i].ravel()
-                        ncols = m2.shape[2]
-                        start_idx = int(br_row) * int(ncols) + int(br_col)
-                        end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
-                        mask_rav[start_idx:end_idx] += cr_dqval
-                        # write back to the 2D array in case ravel returned a copy
-                        m2[i] = mask_rav.reshape(m2[i].shape)
-                    else:
-                        m2[i][br_row, br_col: min(int(br_col+cosm_tail_i), m2[i].shape[1])] += cr_dqval
+                    # Add a tail at the end of each row segment in this connected CR
+                    for br_row in np.unique(CR_j_inds[0]):
+                        row_cols = CR_j_inds[1][CR_j_inds[0] == br_row]
+                        br_col = int(np.max(row_cols) + 1)
+
+                        if mode == 'full':
+                            mask_rav = m2[i].ravel()
+                            ncols = m2.shape[2]
+                            start_idx = int(br_row) * int(ncols) + int(br_col)
+                            end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
+                            mask_rav[start_idx:end_idx] += cr_dqval
+                            m2[i] = mask_rav.reshape(m2[i].shape)
+                        else:
+                            m2[i][int(br_row), br_col:min(int(br_col + cosm_tail_i), m2[i].shape[1])] += cr_dqval
                 m2[i][m2[i] > cr_dqval] = cr_dqval #just in case there was any overlap between flagged cosmic rays
             # If binVal is empty, the histogram has no minima except at an endpoint. 
             else:

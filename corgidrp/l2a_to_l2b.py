@@ -538,7 +538,8 @@ def desmear(input_dataset, detector_params, detector_regions=None, auto_decide=F
     EXCAM has no shutter, and so continues to illuminate the detector during
     readout. This creates a "smearing" effect into the resulting images. The
     desmear function corrects for this effect. There are a small number of use
-    cases for not desmearing data (e.g. time-varying raster data).
+    cases for not desmearing data (e.g. time-varying raster data or frames with 
+    electron signal comparable or less than read noise).
 
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (L2a-level)
@@ -651,6 +652,13 @@ def desmear(input_dataset, detector_params, detector_regions=None, auto_decide=F
             # List of bin values where the histogram has a miminum
             binVal = binCenter[1:-1][bV]
 
+            try: # use measured gain if available
+                emgain = frames_data[i].ext_hdr['EMGAIN_M']
+            except:
+                if frames_data[i].ext_hdr['EMGAIN_A'] > 0: # use applied EM gain if available
+                    emgain = frames_data[i].ext_hdr['EMGAIN_A']
+                else: # otherwise use commanded EM gain
+                    emgain = frames_data[i].ext_hdr['EMGAIN_C']
             # Choose the first minimum as the threshold. this will be the lowest
             # intensity value above the background intensity level. All pixels
             # with greater intensity must be "signal". 
@@ -660,7 +668,18 @@ def desmear(input_dataset, detector_params, detector_regions=None, auto_decide=F
             # If binVal is empty, the histogram has no minima except at an endpoint. 
             else:
                 data_signal = image_data
-            if np.mean(data_signal) >= rn_factor * rn:
+            # rn/emgain since frames have already been divided by EM gain
+            eff_rn = rn/emgain # default assumption
+            if 'HISTORY' in frames_data[i].ext_hdr.keys():
+                hist_str = str(frames_data[i].ext_hdr['HISTORY'])
+                split_hist_str = hist_str.split('\n')
+                clean_hist_str = ''
+                for piece in split_hist_str:
+                    clean_hist_str += piece
+                if 'data divided by EM gain' not in clean_hist_str:
+                    eff_rn = rn
+
+            if np.mean(data_signal) >= rn_factor * eff_rn: 
                 desmear_flag = True
             else:
                 desmear_flag = False
