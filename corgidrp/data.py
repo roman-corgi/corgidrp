@@ -401,6 +401,7 @@ class Image():
         filename (str): the filename corresponding to this Image
         filedir (str): the file directory on disk where this image is to be/already saved.
         filepath (str): full path to the file on disk (if it exists)
+        em_gain (float): EM gain of the frame: measured if available, else applied, else commanded (read-only)
     """
     def __init__(self, data_or_filepath, pri_hdr=None, ext_hdr=None, err = None, dq = None, err_hdr = None, dq_hdr = None, input_hdulist = None):
         if isinstance(data_or_filepath, str):
@@ -790,6 +791,21 @@ class Image():
         # record history since 2-D error map doesn't track individual terms
         self.err_hdr['HISTORY'] = "Errors rescaled by: {0}".format(scale_name)
 
+
+    @property
+    def em_gain(self):
+        """
+        EM gain of the frame, from the best header value available.
+
+        Returns:
+            float: ``EMGAIN_M`` (measured) if present, else ``EMGAIN_A`` (applied) if positive, else
+            ``EMGAIN_C`` (commanded).
+        """
+        if "EMGAIN_M" in self.ext_hdr:
+            return self.ext_hdr["EMGAIN_M"]
+        if self.ext_hdr.get("EMGAIN_A", 0) > 0:
+            return self.ext_hdr["EMGAIN_A"]
+        return self.ext_hdr["EMGAIN_C"]
 
     def get_hash(self):
         """

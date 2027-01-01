@@ -38,5 +38,22 @@ def test_emgain_div():
     assert np.mean(gain_dataset.all_err[1]) == pytest.approx(np.mean(dataset.all_err[1])/emgain1, abs=1e-3)
     
 
+def test_em_gain_choice():
+    """
+    The EM gain of a frame is the measured gain if present, else the applied gain if positive,
+    else the commanded gain.
+    """
+    prhd, exthd = create_default_L1_headers()
+    exthd["EMGAIN_C"], exthd["EMGAIN_A"] = 100., -1.
+    exthd.remove("EMGAIN_M", ignore_missing=True)
+    frame = Image(np.ones([8, 8]), pri_hdr=prhd, ext_hdr=exthd)
+    assert frame.em_gain == 100.
+    frame.ext_hdr["EMGAIN_A"] = 110.
+    assert frame.em_gain == 110.
+    frame.ext_hdr["EMGAIN_M"] = 120.
+    assert frame.em_gain == 120.
+
+
 if __name__ == "__main__":
     test_emgain_div()
+    test_em_gain_choice()

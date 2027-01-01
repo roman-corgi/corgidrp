@@ -27,14 +27,18 @@ thisfile_dir = os.path.dirname(__file__) # this file's folder
 
 POL_VISITID_OFFSETS = {'POL0': 0, 'POL45': 100}
 UNOCCULTED_VISITID_OFFSET = 1000
+TARGET_VISITID_OFFSETS = {'ScienceStar': 0, 'RefStar': 50}
+ROLL_VISITID_OFFSETS = {32: 0, 45: 10, 62: 20}
 
 
-def visitid_for_pol_mode(base_visitid, dpamname, visit_offset=0):
-    """Return a VISITID shifted by polarimetry analyzer state and visit type.
+def visitid_for_pol_mode(base_visitid, dpamname, targetname, rotation_angle, visit_offset=0):
+    """Return a VISITID shifted by polarimetry analyzer state, target, roll angle and visit type.
 
     Args:
         base_visitid (str or int): Original FITS primary-header VISITID.
         dpamname (str): Polarimetry analyzer state, e.g. ``POL0`` or ``POL45``.
+        targetname (str): Target name. Each target has its own visits.
+        rotation_angle (float): Telescope roll angle. Each roll has its own visit.
         visit_offset (int): Additional offset for a different observing visit
             type, such as unocculted/ND frames.
 
@@ -43,7 +47,8 @@ def visitid_for_pol_mode(base_visitid, dpamname, visit_offset=0):
     """
     base_visitid = str(base_visitid).strip()
     dpamname = str(dpamname).strip()
-    offset = visit_offset + POL_VISITID_OFFSETS.get(dpamname, 0)
+    offset = (visit_offset + POL_VISITID_OFFSETS.get(dpamname, 0)
+              + TARGET_VISITID_OFFSETS[targetname] + ROLL_VISITID_OFFSETS[rotation_angle])
     if offset == 0:
         return base_visitid
 
@@ -106,6 +111,8 @@ def fake_satspot_frame_for_visit(targetname, wollaston, rotation_angle, astrom_c
     split_frame.pri_hdr['VISITID'] = visitid_for_pol_mode(
         split_frame.pri_hdr['VISITID'],
         wollaston,
+        targetname,
+        rotation_angle,
         visit_offset=visit_offset,
     )
     split_frame.pri_hdr['PA_APER'] = rotation_angle
@@ -394,7 +401,7 @@ def test_l3_to_l4_pol_e2e(e2edata_path, e2eoutput_path):
                     stellar_sys_wp_img.pri_hdr['TARGET'] = targetname
                     stellar_sys_wp_img.ext_hdr['DPAMNAME'] = wollaston
                     stellar_sys_wp_img.pri_hdr['VISITID'] = visitid_for_pol_mode(
-                        stellar_sys_wp_img.pri_hdr['VISITID'], wollaston
+                        stellar_sys_wp_img.pri_hdr['VISITID'], wollaston, targetname, rotation_angle
                     )
                     stellar_sys_wp_img.pri_hdr['PA_APER'] = rotation_angle
                     stellar_sys_wp_img.ext_hdr['NORTHANG'] = astrom_cal.northangle-(rotation_angle-astrom_cal.pri_hdr['PA_APER'])
@@ -462,6 +469,8 @@ def test_l3_to_l4_pol_e2e(e2edata_path, e2eoutput_path):
                 stellar_nd_wp_img.pri_hdr['VISITID'] = visitid_for_pol_mode(
                     stellar_nd_wp_img.pri_hdr['VISITID'],
                     wollaston,
+                    targetname,
+                    rotation_angle,
                     visit_offset=UNOCCULTED_VISITID_OFFSET,
                 )
                 stellar_nd_wp_img.ext_hdr['FPAMNAME'] = "ND225"

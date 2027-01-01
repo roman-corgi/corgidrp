@@ -301,7 +301,8 @@ def test_l2b_to_l3(e2edata_path, e2eoutput_path):
     ########################################################
 
     # Build the +offset and -offset satspot image (identical for mock purposes).
-    satellite_spot_image = create_synthetic_satellite_spot_image([55,55],1e-4,0,2,14.79,amplitude_multiplier=1000)
+    # 1000 photoelectrons at the peak of each spot, so that find_star detects them above the noise it assumes.
+    satellite_spot_image = create_synthetic_satellite_spot_image([55,55],1e-4,0,2,14.79,amplitude_multiplier=1e7)
     big_array = np.zeros(big_array_size)
     big_rows, big_cols = big_array_size
     small_rows, small_cols = satellite_spot_image.shape

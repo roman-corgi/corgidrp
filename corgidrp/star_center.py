@@ -1,5 +1,8 @@
+import warnings
+
 import numpy as np
-from scipy.optimize import minimize
+from scipy.ndimage import uniform_filter
+from scipy.optimize import least_squares, minimize
 
 # Define default parameters for the satellite spot finding algorithm
 # Spot separation in pixels
@@ -477,8 +480,8 @@ def _roi_mask_for_spots(optim_params, fixed_params):
         )
 
     # Cost is negative because scipy minimizes the cost function
-    # but we want to maximize the sum.
-    cost = -np.sum(roi_mask * spotArray)
+    # but we want to maximize the sum. nansum leaves out bad pixels, which are NaN.
+    cost = -np.nansum(roi_mask * spotArray)
 
     return cost, roi_mask
 
@@ -753,7 +756,8 @@ def calc_star_location_from_spots(spotArray, xOffsetGuess, yOffsetGuess, tuningP
                         nSubpixels=nSubpixels,
                     )
 
-                costFuncMat[iy, ix] = np.sum(roi_mask * spotArray)
+                # nansum leaves out bad pixels, which are NaN; with sum, one NaN anywhere in the image makes every cost NaN
+                costFuncMat[iy, ix] = np.nansum(roi_mask * spotArray)
 
         xOffsetEst, yOffsetEst = find_optimum_2d(
             xOffsetVec, yOffsetVec, costFuncMat, np.ones_like(costFuncMat)
@@ -890,7 +894,8 @@ def calc_spot_separation(spotArray, xOffset, yOffset, tuningParamDict):
                     nSubpixels=nSubpixels,
                 )
 
-            costFuncVec[iSep] = np.sum(roi_mask * spotArray)
+            # nansum leaves out bad pixels, which are NaN
+            costFuncVec[iSep] = np.nansum(roi_mask * spotArray)
 
         # At the first iteration, uses the maximum instead of a
         # quadratic fit in order to get a larger capture range.
@@ -1037,3 +1042,263 @@ def star_center_from_satellite_spots(
 
     # return star_xy, list_spots_xy
     return star_xy, None
+
+
+def frame_variance_model(signal, exptime, em_gain, read_noise):
+    """
+    Variance of a single EMCCD frame in analog mode, in the units of ``signal`` squared.
+
+    The variance in electrons is (2 - 1/g) * S + (RN / g)**2, where S is the signal in
+    electrons per frame, g the EM gain and RN the read noise in electrons at the output of
+    the EM register, as the KGain calibration gives it. 2 - 1/g approximates the square of
+    the excess noise factor of the EM register to within 1 % for the register lengths of the
+    Roman Coronagraph EMCCD, and is 1 for unity gain. Pointing jitter between frames and the
+    noise correlation from resampling are not included.
+
+    Args:
+        signal (numpy.ndarray or float): Expected signal in photoelectron/s. Negative
+            values are treated as zero.
+        exptime (numpy.ndarray or float): Exposure time of the frame in seconds. With 1,
+            ``signal`` and the returned variance are per frame instead of per second.
+        em_gain (numpy.ndarray or float): EM gain of the frame.
+        read_noise (numpy.ndarray or float): Read noise in electrons, not divided by the EM gain.
+
+    Returns:
+        numpy.ndarray: Variance in (photoelectron/s)**2, broadcast over the inputs.
+    """
+    em_gain = np.maximum(em_gain, 1.0)
+    excess_noise_squared = 2.0 - 1.0 / em_gain
+    signal_electrons = np.clip(signal, 0, None) * exptime
+    variance_electrons = excess_noise_squared * signal_electrons + (read_noise / em_gain) ** 2
+    return variance_electrons / exptime ** 2
+
+
+def _smooth_finite(image, size=3):
+    """
+    Mean over a ``size`` x ``size`` box that skips non-finite pixels.
+
+    Args:
+        image (numpy.ndarray): 2D image.
+        size (int): Box width in pixels.
+
+    Returns:
+        numpy.ndarray: Smoothed image, NaN where the box holds no finite pixel.
+    """
+    finite = np.isfinite(image)
+    summed = uniform_filter(np.where(finite, image, 0.0), size=size, mode="nearest")
+    counts = uniform_filter(finite.astype(float), size=size, mode="nearest")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(counts > 0, summed / counts, np.nan)
+
+
+def combine_satellite_spot_frames(frames, beam=None, k_sigma=5.0):
+    """
+    Combines one group of satellite-spot frames into a clipped mean and its variance.
+
+    For each pixel, frames with DQ set, frames with a non-finite value, and frames more than
+    ``k_sigma`` standard deviations from the median of the group are left out, and the
+    remaining frames are averaged. The clip catches cosmic rays and flickering pixels that
+    the DQ array does not flag. Its standard deviation is the larger of two estimates, both
+    taken over 3 x 3 pixels: the noise model of ``frame_variance_model``, and the median
+    absolute deviation (MAD) of the frames. The MAD covers changes between frames that the
+    noise model does not contain, such as pointing jitter or a varying brightness; for a
+    single pixel it is too uncertain in groups of a few frames, hence the 3 x 3 pixels. The
+    returned variance comes from the noise model alone. With fewer than three frames the
+    median cannot reject an outlier, so the clip is skipped.
+
+    Args:
+        frames (list of corgidrp.data.Image): Frames of one group. Data in photoelectron/s are
+            converted to electrons per frame for the noise model with ``EXPTIME``; the read noise
+            is ``RN``, or 1 electron after EM gain if ``RN`` is missing or not positive.
+        beam (int, optional): Polarimetric beam (first axis of the data) to use, or None for 2D data.
+        k_sigma (float): Clipping threshold in standard deviations.
+
+    Returns:
+        tuple:
+            numpy.ndarray: Mean image (ny, nx), NaN where no frame is kept.
+
+            numpy.ndarray: Variance of the mean image (ny, nx), NaN where no frame is kept.
+    """
+    images = np.array([frame.data if beam is None else frame.data[beam] for frame in frames], dtype=float)
+    dq = np.array([frame.dq if beam is None else frame.dq[beam] for frame in frames])
+    exptime = np.array([float(frame.ext_hdr["EXPTIME"]) if str(frame.ext_hdr.get("BUNIT", "")).endswith("/s")
+                        else 1.0 for frame in frames])
+    em_gain = np.array([float(frame.em_gain) for frame in frames])
+    read_noise = np.array([float(frame.ext_hdr.get("RN", -999.)) for frame in frames])
+    if np.any(read_noise <= 0):
+        warnings.warn("RN missing from the header; the read-noise variance is set to 1 electron**2 per frame.")
+        # (RN / g)**2 = 1 electron**2 keeps the weights finite where the signal is zero.
+        read_noise = np.where(read_noise > 0, read_noise, np.maximum(em_gain, 1.0))
+
+    valid = (dq == 0) & np.isfinite(images)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        median = np.nanmedian(np.where(valid, images, np.nan), axis=0)
+        mad = np.nanmedian(np.where(valid, np.abs(images - median), np.nan), axis=0)
+    per_frame = (slice(None), None, None)
+    frame_variance = frame_variance_model(_smooth_finite(median), exptime[per_frame], em_gain[per_frame],
+                                          read_noise[per_frame])
+
+    if len(frames) >= 3:
+        # 1.4826 converts the MAD to the standard deviation of Gaussian noise.
+        clip_variance = np.fmax(frame_variance, _smooth_finite((1.4826 * mad) ** 2))
+        with np.errstate(invalid="ignore"):
+            valid &= np.abs(images - median) <= k_sigma * np.sqrt(clip_variance)
+    elif np.isfinite(k_sigma):
+        warnings.warn(f"A satellite-spot group has {len(frames)} frame(s), too few to reject outliers, so none are clipped.")
+
+    n_kept = valid.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(valid, images, 0.0).sum(axis=0) / n_kept
+        variance = np.where(valid, frame_variance, 0.0).sum(axis=0) / n_kept ** 2
+    mean[n_kept == 0] = np.nan
+    variance[n_kept == 0] = np.nan
+    return mean, variance
+
+
+def fit_gaussian_to_satellite_spot(image, variance, x_guess, y_guess, box_half_width, min_amplitude_snr=4.0):
+    """
+    Fits one satellite spot with a circular Gaussian, weighted by the inverse variance.
+
+    The model is amplitude * exp(-r**2 / (2 sigma**2)) + constant inside a square box of
+    2 * ``box_half_width`` + 1 pixels centred on the nearest pixel to the guess. Pixels with a
+    non-finite value or variance get zero weight. The fit starts at the brightest pixel of the
+    box smoothed over 3 x 3 pixels, keeps the position inside the box, and bounds the width
+    between 0.5 pixels and ``box_half_width``. After the first fit the box is centred on the
+    fitted position and the fit repeated once from the first solution, so that a guess off by
+    a few pixels still ends with the spot in the middle of the box. A fit whose amplitude is
+    below ``min_amplitude_snr`` times its uncertainty, or whose position or width ends on a
+    bound, has found noise rather than a spot and is rejected.
+
+    Args:
+        image (numpy.ndarray): 2D spot image.
+        variance (numpy.ndarray): 2D variance of ``image``.
+        x_guess (float): Starting guess for the x (column) position in pixels.
+        y_guess (float): Starting guess for the y (row) position in pixels.
+        box_half_width (int): Half-width of the fitting box in pixels.
+        min_amplitude_snr (float): Smallest ratio of the fitted amplitude to its uncertainty
+            for the spot to count as detected. Fits to pure noise in an 11 x 11 box exceed 4
+            in about 1 of 3000 trials.
+
+    Returns:
+        tuple:
+            numpy.ndarray: Fitted (x, y) position in pixels.
+
+            numpy.ndarray: 2 x 2 covariance matrix of the position in pixels**2, from the
+            variances alone. It does not include pointing jitter between the frames.
+
+    Raises:
+        ValueError: If the box falls outside the image, holds fewer usable pixels than
+            the model has parameters, or the spot is not detected.
+    """
+    x_fit, y_fit = float(x_guess), float(y_guess)
+    solution = None
+    for _ in range(2):
+        x_box, y_box = int(round(x_fit)), int(round(y_fit))
+        y_lo, y_hi = y_box - box_half_width, y_box + box_half_width + 1
+        x_lo, x_hi = x_box - box_half_width, x_box + box_half_width + 1
+        if y_lo < 0 or x_lo < 0 or y_hi > image.shape[0] or x_hi > image.shape[1]:
+            raise ValueError(f"Satellite spot fitting box around ({x_box}, {y_box}) extends outside the image.")
+        box = image[y_lo:y_hi, x_lo:x_hi]
+        box_variance = variance[y_lo:y_hi, x_lo:x_hi]
+        usable = np.isfinite(box) & np.isfinite(box_variance) & (box_variance > 0)
+        if usable.sum() <= 5:
+            raise ValueError(f"Too few usable pixels to fit the satellite spot near ({x_box}, {y_box}).")
+        yy, xx = np.mgrid[y_lo:y_hi, x_lo:x_hi]
+        xx, yy, data = xx[usable], yy[usable], box[usable]
+        inverse_sigma = 1.0 / np.sqrt(box_variance[usable])
+
+        def weighted_residuals(params):
+            x0, y0, width, amplitude, constant = params
+            model = amplitude * np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * width ** 2)) + constant
+            return (model - data) * inverse_sigma
+
+        if solution is None:
+            # Starting at the brightest pixel of the smoothed box, and bounding the width from
+            # below, keeps a guess a few pixels off from converging onto a single noisy pixel.
+            y_peak, x_peak = np.unravel_index(np.nanargmax(np.where(usable, _smooth_finite(box), np.nan)), box.shape)
+            solution = [x_lo + x_peak, y_lo + y_peak, 1.0, max(np.max(data), 1e-6), 0.0]
+        bounds = ([x_lo - 0.5, y_lo - 0.5, 0.5, 0.0, -np.inf],
+                  [x_hi - 0.5, y_hi - 0.5, box_half_width, np.inf, np.inf])
+        result = least_squares(weighted_residuals, solution, bounds=bounds, x_scale="jac")
+        solution = result.x
+        x_fit, y_fit = solution[:2]
+
+    # Not scaled by the reduced chi-square: on bright spots it exceeds 1 because the spot is
+    # not exactly Gaussian, which does not move the fitted position.
+    covariance = np.linalg.pinv(result.jac.T @ result.jac)
+    amplitude, amplitude_err = result.x[3], np.sqrt(covariance[3, 3])
+    on_bound = np.any(np.isclose(result.x[:3], bounds[0][:3], atol=1e-3) |
+                      np.isclose(result.x[:3], bounds[1][:3], atol=1e-3))
+    if not amplitude > min_amplitude_snr * amplitude_err or on_bound:
+        raise ValueError(f"No satellite spot detected near ({x_guess:.1f}, {y_guess:.1f}): amplitude "
+                         f"{amplitude:.3g} +/- {amplitude_err:.3g}, fit on a bound: {on_bound}.")
+    return np.array([x_fit, y_fit]), covariance[:2, :2]
+
+
+def star_center_from_gaussian_spot_fits(spot_image, spot_variance, star_coordinate_guess, thetaOffsetGuess, tuningParamDict):
+    """
+    Estimates the star position from a variance-weighted Gaussian fit to each satellite spot.
+
+    Each spot is fitted with ``fit_gaussian_to_satellite_spot`` around its expected position,
+    given by the star guess, ``spotSepPix`` and the pair angles ``probeRotVecDeg`` plus ``thetaOffsetGuess``.
+    The midpoint of each pair of opposite spots estimates the star independently of the spot
+    separation and of the pattern angle. The star position is the inverse-covariance-weighted
+    mean of the pair midpoints, so a spot made noisy by a disk or a bright background counts
+    for little. A pair in which a spot is not detected is left out with a warning.
+
+    Args:
+        spot_image (numpy.ndarray): 2D image of the satellite spots with the unprobed image
+            subtracted, ``(I_plus + I_minus) / 2 - I_unprobed``.
+        spot_variance (numpy.ndarray): 2D variance of ``spot_image``.
+        star_coordinate_guess (tuple of float): Starting guess for the absolute (x, y)
+            position of the star in pixels.
+        thetaOffsetGuess (float): Rotation of the spot pattern on the detector relative to
+            ``probeRotVecDeg``, in degrees counterclockwise.
+        tuningParamDict (dict): The ``offset`` section of the satellite spot parameters. Uses
+            ``spotSepPix``, ``probeRotVecDeg``, and ``roiRadiusPix``, whose value rounded up
+            sets the half-width of the fitting box in pixels.
+
+    Returns:
+        tuple:
+            numpy.ndarray: Estimated absolute (x, y) position of the star in pixels.
+
+            numpy.ndarray: 2 x 2 covariance matrix of the star position in pixels**2.
+
+            numpy.ndarray: Fitted (x, y) positions of the spots of the pairs used, shape
+            (2 * n_pairs, 2), with the two spots of each pair in consecutive rows.
+
+            numpy.ndarray: Position covariance of each spot, shape (2 * n_pairs, 2, 2).
+
+    Raises:
+        ValueError: If no pair has both spots detected.
+    """
+    separation = tuningParamDict["spotSepPix"]
+    box_half_width = int(np.ceil(tuningParamDict["roiRadiusPix"]))
+    x_star, y_star = star_coordinate_guess
+
+    spot_positions, spot_covariances = [], []
+    for pair_angle_deg in tuningParamDict["probeRotVecDeg"]:
+        theta = np.deg2rad(pair_angle_deg + thetaOffsetGuess)
+        try:
+            pair = [fit_gaussian_to_satellite_spot(spot_image, spot_variance,
+                                                   x_star + side * separation * np.cos(theta),
+                                                   y_star + side * separation * np.sin(theta),
+                                                   box_half_width)
+                    for side in (1, -1)]
+        except ValueError as error:
+            warnings.warn(f"Satellite spot pair at {pair_angle_deg} deg left out: {error}")
+            continue
+        for position, covariance in pair:
+            spot_positions.append(position)
+            spot_covariances.append(covariance)
+    if not spot_positions:
+        raise ValueError("No satellite spot pair was detected, so the star position cannot be measured.")
+    spot_positions = np.array(spot_positions)
+    spot_covariances = np.array(spot_covariances)
+
+    midpoints = (spot_positions[0::2] + spot_positions[1::2]) / 2
+    midpoint_weights = np.linalg.inv((spot_covariances[0::2] + spot_covariances[1::2]) / 4)
+    star_covariance = np.linalg.inv(midpoint_weights.sum(axis=0))
+    star_xy = star_covariance @ np.einsum("pij,pj->i", midpoint_weights, midpoints)
+    return star_xy, star_covariance, spot_positions, spot_covariances
