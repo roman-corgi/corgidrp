@@ -50,16 +50,20 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
     Create the WCS headers for the dataset.
 
     The boresight offset of the AstrometricCalibration (`avg_offset`) is the on-sky offset, east and north,
-    from the commanded pointing (RA/DEC) to the detector center, measured at the orientation of the calibration.
-    `boresight_offset_frame` sets how it carries over to a frame at another roll. With "instrument" the misalignment
-    is fixed to the instrument: the offset is converted into a detector vector with the orientation of the calibration
-    and back into an on-sky offset with the orientation of each frame, so it turns on the sky with the roll. With "sky"
-    the same east and north offset applies at every roll. Both agree at the roll of the calibration. CRVAL is the sky
-    position of the reference pixel CRPIX for that frame, for any declination.
+    from the commanded pointing (RA/DEC) to the calibration's reference pixel, measured at the orientation of the
+    calibration. The reference pixel is the 0-based detector pixel REFPIX_X/REFPIX_Y of the calibration, or 0-based
+    (511, 511) (1-based (512, 512)) for calibrations made before these keywords existed. It is only a reporting
+    convention: the offset is first carried over to the detector center, so the WCS does not depend on it.
+    `boresight_offset_frame` sets how the offset of the detector center carries over to a frame at another roll. With
+    "instrument" the misalignment is fixed to the instrument: the offset is converted into a detector vector with the
+    orientation of the calibration and back into an on-sky offset with the orientation of each frame, so it turns on
+    the sky with the roll. With "sky" the same east and north offset applies at every roll. Both agree at the roll of
+    the calibration. CRVAL is the sky position of the reference pixel CRPIX for that frame, for any declination.
 
     The offset is measured on the calibration visit. Pointing errors that differ from visit to visit add to it, so
     on other visits it may describe the pointing no better than the commanded position does; with
-    `apply_boresight_offset=False` the commanded pointing is placed at the detector center instead.
+    `apply_boresight_offset=False` the commanded pointing is placed at the detector center (1-based (512, 512) for
+    1024 x 1024 frames) instead, whatever pixel the calibration reports.
 
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (L2b-level)
@@ -84,14 +88,21 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
     pa_aper_deg_astrom = astrom_calibration.pri_hdr['PA_APER'] 
     ra_offset, dec_offset = astrom_calibration.avg_offset
 
+    cal_cdmatrix = _cd_matrix(platescale, northangle)
+
     # create wcs for each image in the dataset
     for image in updated_dataset:
 
         im_data = image.data
         image_y, image_x = im_data.shape
         center_pixel = [(image_x-1) // 2, (image_y-1) // 2]
-        # 1-based pixel of the detector center, where compute_boresight measures the boresight (512 for 1024 pixels)
+        # 1-based pixel of the detector center (512 for 1024 pixels)
         detector_center = np.array([image_x // 2, image_y // 2], dtype=float)
+        # detector vector [pixel] from the detector center to the pixel at which the calibration reports the boresight, its
+        # 0-based REFPIX_X/REFPIX_Y; zero for calibrations that do not record it
+        reference_from_center = np.zeros(2)
+        if astrom_calibration.reference_pixel is not None:
+            reference_from_center = astrom_calibration.reference_pixel + 1. - detector_center
         if offset is not None:
             center_pixel[0] += offset[0]
             center_pixel[1] += offset[1]
@@ -105,11 +116,12 @@ def create_wcs(input_dataset, astrom_calibration, offset=None, apply_boresight_o
         # plus the change in PA_APER; checked on data taken at other rolls, where the opposite sign rotates the stars
         cdmatrix = _cd_matrix(platescale, northangle + roll_offset_deg)
 
-        # detector vector [pixel] from where the commanded pointing lands to the detector center
         boresight_pix = np.zeros(2)
         if apply_boresight_offset:
-            offset_cdmatrix = cdmatrix if boresight_offset_frame == "sky" else _cd_matrix(platescale, northangle)
-            boresight_pix = np.linalg.solve(offset_cdmatrix, [ra_offset, dec_offset])
+            # detector vector [pixel] from where the commanded pointing landed in the calibration to the detector center
+            boresight_pix = np.linalg.solve(cal_cdmatrix, [ra_offset, dec_offset]) - reference_from_center
+            if boresight_offset_frame == "sky":
+                boresight_pix = np.linalg.solve(cdmatrix, cal_cdmatrix @ boresight_pix)
 
         # the commanded pointing lands at the detector center minus boresight_pix; CRVAL is the sky position of CRPIX
         frame_wcs = _cd_to_wcs(cdmatrix, detector_center - boresight_pix, [target_ra, target_dec])
