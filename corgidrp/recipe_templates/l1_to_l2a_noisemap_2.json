@@ -20,8 +20,8 @@
                 "DetectorParams" : "AUTOMATIC"
             },
             "keywords" : {
-                "CR_threshold_check" : false,
-                "weighting" : false
+                "CR_threshold_check" : true,
+                "weighting" : true
             }
         },
         {

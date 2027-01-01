@@ -176,7 +176,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                        platescale=0.0218, pol_beams_sep_diam=7.5, 
                        pol_beams_alignment_angle_wp1=0, pol_beams_alignment_angle_wp2=45, coronagraph_iwa_radius=None,
                        median_filter_mode=0, cosm_thresh=0.95, 
-                       median_filter_size=(10,10), median_filter_histogram_nbins=2000):
+                       median_filter_size=(10,10), median_filter_histogram_nbins=2000, use_inflection_point_for_cr_threshold=False):
     """
     Detects cosmic rays in a given dataset. Updates the DQ to reflect the pixels that are affected.
 
@@ -258,7 +258,8 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
         median_filter_histogram_nbins (int):
             Number of bins to use when making a histogram of the input frame minus the median-filtered frame to determine where the first local minimum above the background peak is. That local minimum 
             is then used as a threshold above which to flag cosmic rays when median_filter_mode > 0.
-            
+        use_inflection_point_for_cr_threshold (bool):
+            If True, use the inflection point of the histogram to determine the cosmic ray threshold instead of the first local minimum. Defaults to False. Only relevant if median_filter_mode > 0.
 
 
     Returns:
@@ -465,7 +466,44 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
             bV[np.where(binCenter<0)] = False
 
             # if there is a local max (e.g., background), restrict the local minimum 
-            # Find first inflection point above the dominant local maximum (background peak)
+            # Select threshold reference point for CR detection:
+            # - Default: first minimum after the first local maximum
+            # - Optional: first minimum after the first inflection point following that local maximum
+            if np.any(bVmax):
+                # Local maxima in full Icount/binCenter indexing
+                local_max_inds = np.where(bVmax)[0] + 1
+                first_max_idx = local_max_inds[0]
+
+                # Local minima in full Icount/binCenter indexing
+                local_min_inds = np.where(
+                    np.logical_and(
+                        Icount[1:-1] <= Icount[:-2],
+                        Icount[1:-1] < Icount[2:]
+                    )
+                )[0] + 1
+                local_min_inds = local_min_inds[binCenter[local_min_inds] >= 0]
+
+                if use_inflection_point_for_cr_threshold:
+                    # Second derivative crosses non-negative after peak ~ first inflection
+                    d2 = np.diff(Icount.astype(float), n=2)  # maps to Icount index + 1
+                    start = max(first_max_idx - 1, 0)
+                    post_inflect = np.where(d2[start:] >= 0)[0]
+                    if post_inflect.size > 0:
+                        ref_idx = start + post_inflect[0] + 1
+                    else:
+                        ref_idx = first_max_idx
+                else:
+                    ref_idx = first_max_idx
+
+                # Keep only minima strictly after the selected reference
+                bV[:] = False
+                post_ref_mins = local_min_inds[local_min_inds > ref_idx]
+                if post_ref_mins.size > 0:
+                    # bV index k corresponds to Icount index k+1
+                    bV[post_ref_mins - 1] = True
+
+                # Prevent legacy local-max cutoff block below from reapplying a weaker cutoff
+                bVmax[:] = False
             if np.any(bVmax):
                 # Indices of local maxima in full Icount indexing
                 local_max_inds = np.where(bVmax)[0] + 1
@@ -501,45 +539,69 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
             if np.size(binVal) > 0:
                 thresh = binVal[0]
                 m2[i,:,:] = (flag_cr_input > thresh).astype(int) * cr_dqval
+
                 # now mask tails after end points of saturating cosmic rays that were found:
                 # First, make a labeled array, where each cosmic ray is numbered and that number is assigned 
                 # as the value for every pixel in that cosmic ray
+
                 labeled_ar, num_cr = label((m2[i] >= cr_dqval))
-                if num_cr > 5000: #20000: #XXX make optional input; num_cr very high means no cosmic rays found, just parts of the FPN
+                if num_cr > 120000:
+                    # If too many connected components were found, tighten the threshold:
+                    # use the first local minimum strictly after the inflection point (if available).
+                    if 'infl_idx' in locals():
+                        local_min_inds = np.where(
+                            np.logical_and(
+                                Icount[1:-1] <= Icount[:-2],
+                                Icount[1:-1] < Icount[2:]
+                            )
+                        )[0] + 1  # map back to full Icount/binCenter indexing
+                        local_min_inds = local_min_inds[binCenter[local_min_inds] >= 0]
+                        post_inflect_mins = local_min_inds[local_min_inds > infl_idx]
+
+                        if post_inflect_mins.size > 0:
+                            thresh = binCenter[post_inflect_mins[0]]
+                            m2[i, :, :] = (flag_cr_input > thresh).astype(int) * cr_dqval
+                            labeled_ar, num_cr = label((m2[i] >= cr_dqval))
+
+                # Fallback if still pathological or no usable inflection-based minimum
+                if num_cr > 120000:
+                    m2[i, :, :] = np.zeros_like(flag_cr_input)
+                    thresh = np.inf  # i.e., no threshold cut
+                    num_cr = 0       # prevents tail loop below
                     m2[i,:,:] = np.zeros_like(flag_cr_input)
                     thresh = np.inf #i.e., no threshold cut
                     num_cr = 0 # makes the for loop below not run, which is what we want
-                for j in range(1, num_cr+1):
-                    CR_j_inds = np.where(labeled_ar == j)
-                    # Then add a tail to the CR: XXX
-                    # Add a tail at the end of each row segment in this connected CR
-                    for br_row in np.unique(CR_j_inds[0]):
-                        row_cols = CR_j_inds[1][CR_j_inds[0] == br_row]
-                        br_col = int(np.max(row_cols) + 1)
+                # for j in range(1, num_cr+1):
+                #     CR_j_inds = np.where(labeled_ar == j)
+                #     # Then add a tail to the CR: XXX
+                #     # Add a tail at the end of each row segment in this connected CR
+                #     for br_row in np.unique(CR_j_inds[0]):
+                #         row_cols = CR_j_inds[1][CR_j_inds[0] == br_row]
+                #         br_col = int(np.max(row_cols) + 1)
 
-                        if mode == 'full':
-                            mask_rav = m2[i].ravel()
-                            ncols = m2.shape[2]
-                            start_idx = int(br_row) * int(ncols) + int(br_col)
-                            end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
-                            mask_rav[start_idx:end_idx] += cr_dqval
-                            m2[i] = mask_rav.reshape(m2[i].shape)
-                        else:
-                            m2[i][int(br_row), br_col:min(int(br_col + cosm_tail_i), m2[i].shape[1])] += cr_dqval
+                #         if mode == 'full':
+                #             mask_rav = m2[i].ravel()
+                #             ncols = m2.shape[2]
+                #             start_idx = int(br_row) * int(ncols) + int(br_col)
+                #             end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
+                #             mask_rav[start_idx:end_idx] += cr_dqval
+                #             m2[i] = mask_rav.reshape(m2[i].shape)
+                #         else:
+                #             m2[i][int(br_row), br_col:min(int(br_col + cosm_tail_i), m2[i].shape[1])] += cr_dqval
 
-                    continue
-                    br_row, br_col = CR_j_inds[0][-1], CR_j_inds[1][-1] + 1
-                    if mode == 'full':
-                        # compute flattened index for (br_row, br_col)
-                        mask_rav = m2[i].ravel()
-                        ncols = m2.shape[2]
-                        start_idx = int(br_row) * int(ncols) + int(br_col)
-                        end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
-                        mask_rav[start_idx:end_idx] += cr_dqval
-                        # write back to the 2D array in case ravel returned a copy
-                        m2[i] = mask_rav.reshape(m2[i].shape)
-                    else:
-                        m2[i][br_row, br_col: min(int(br_col+cosm_tail_i), m2[i].shape[1])] += cr_dqval
+                #     continue
+                #     br_row, br_col = CR_j_inds[0][-1], CR_j_inds[1][-1] + 1
+                #     if mode == 'full':
+                #         # compute flattened index for (br_row, br_col)
+                #         mask_rav = m2[i].ravel()
+                #         ncols = m2.shape[2]
+                #         start_idx = int(br_row) * int(ncols) + int(br_col)
+                #         end_idx = min(start_idx + int(cosm_tail_i), mask_rav.size)
+                #         mask_rav[start_idx:end_idx] += cr_dqval
+                #         # write back to the 2D array in case ravel returned a copy
+                #         m2[i] = mask_rav.reshape(m2[i].shape)
+                #     else:
+                #         m2[i][br_row, br_col: min(int(br_col+cosm_tail_i), m2[i].shape[1])] += cr_dqval
                 m2[i][m2[i] > cr_dqval] = cr_dqval #just in case there was any overlap between flagged cosmic rays
             # If binVal is empty, the histogram has no minima except at an endpoint. 
             else:
@@ -549,7 +611,7 @@ def detect_cosmic_rays(input_dataset, detector_params, k_gain = None, sat_thresh
                 if cosm_sat_fwc > thresh:
                     cosm_sat_fwc = thresh # overwrite 
         # in addition to what was just done, this will catch the cosmic rays that blend in with the background and aren't caught with median filter method.
-        if median_filter_mode > 1:
+        if  median_filter_mode > 1:
             im = flag_cr_input.copy()
             im[m2[i,:,:] > 0] = np.nan
             imm = flag_cosmics(cube=np.stack([im]),

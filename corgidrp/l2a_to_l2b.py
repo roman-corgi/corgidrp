@@ -414,7 +414,7 @@ def convert_to_electrons(input_dataset, k_gain):
     if input_dataset[0].ext_hdr['BUNIT'] != "DN":
         raise ValueError("input dataset must have unit DN for the conversion, not {0}".format(input_dataset[0].ext_hdr['BUNIT']))
     # you should make a copy the dataset to start
-    kgain_dataset = input_dataset.copy()
+    kgain_dataset = input_dataset#XXX .copy()
     kgain_cube = kgain_dataset.all_data
 
     kgain = k_gain.value #extract from caldb

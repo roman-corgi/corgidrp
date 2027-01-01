@@ -33,7 +33,7 @@ def car119_check(input_path, output_path):
     l1_filelist1 = glob(os.path.join(l1_datadir1,'**', "*.fits"), recursive=True)
     l1_filelist = l1_filelist1 + l1_filelist2
 
-    main_output_dir = os.path.join(output_path, "car119_rowrowbias") #output")
+    main_output_dir = os.path.join(output_path, 'car119_inflectionCR_varweights')#"car119_output")
     if not os.path.exists(main_output_dir):
         os.makedirs(main_output_dir)
     #analog_output_dir = os.path.join(main_output_dir, "analog")
@@ -56,7 +56,7 @@ def car119_check(input_path, output_path):
     template1 = "l1_to_l2a_noisemap_1.json"
     template2 = "l1_to_l2a_noisemap_2.json"
     #walker.walk_corgidrp(l1_analog_filelist, "", analog_output_dir, template=analog_template)
-    walker.walk_corgidrp(l1_filelist, "", main_output_dir, template=template1)
+    #walker.walk_corgidrp(l1_filelist, "", main_output_dir, template=template1)
     files2 = glob(os.path.join(main_output_dir, "*im1.fits"))
     walker.walk_corgidrp(files2, "", main_output_dir, template=template2)
     # # remove temporary caldb file

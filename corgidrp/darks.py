@@ -8,6 +8,72 @@ import corgidrp.check as check
 from corgidrp.data import DetectorNoiseMaps, Dark, Image, Dataset, typical_cal_invalid_keywords
 import corgidrp
 
+def variance_combine(dataset_or_image_list, bpmap_list, mean_frame):
+        """
+        Compute per-pixel sample variance around a provided mean frame, while
+        honoring per-frame masks.
+        """
+        if not isinstance(mean_frame, np.ndarray) or mean_frame.ndim != 2:
+            raise TypeError("mean_frame must be a 2D numpy array.")
+
+        sum_sq = np.zeros_like(mean_frame, dtype=float)
+        map_im = np.zeros_like(mean_frame, dtype=int)
+
+        if isinstance(dataset_or_image_list, Dataset):
+            n_frames = len(dataset_or_image_list)
+            for i in range(n_frames):
+                if dataset_or_image_list[0].data is None:
+                    temp = Image(dataset_or_image_list[i].filepath)
+                else:
+                    temp = dataset_or_image_list[i]
+
+                frame_data = temp.data.astype(float)
+                if frame_data.shape != mean_frame.shape:
+                    raise TypeError("All frames must match mean_frame shape.")
+
+                mask = temp.dq.astype(bool)
+                resid = np.ma.masked_array(frame_data - mean_frame, mask)
+                sum_sq += resid.filled(0.0) ** 2
+                map_im += (~resid.mask).astype(int)
+
+        else:
+            if isinstance(dataset_or_image_list, np.ndarray):
+                if dataset_or_image_list.ndim == 2:
+                    dataset_or_image_list = [dataset_or_image_list]
+                elif dataset_or_image_list.ndim == 3:
+                    dataset_or_image_list = list(dataset_or_image_list)
+                else:
+                    dataset_or_image_list = list(dataset_or_image_list)
+
+            if isinstance(bpmap_list, np.ndarray):
+                if bpmap_list.ndim == 2:
+                    bpmap_list = [bpmap_list]
+                elif bpmap_list.ndim == 3:
+                    bpmap_list = list(bpmap_list)
+                else:
+                    bpmap_list = list(bpmap_list)
+
+            if not isinstance(dataset_or_image_list, list) or not isinstance(bpmap_list, list):
+                raise TypeError("Input frames and masks must be lists (or Dataset).")
+            if len(dataset_or_image_list) != len(bpmap_list) or len(dataset_or_image_list) == 0:
+                raise TypeError("Input frame and mask lists must be same non-zero length.")
+
+            for frame, bp in zip(dataset_or_image_list, bpmap_list):
+                if frame.shape != mean_frame.shape or bp.shape != mean_frame.shape:
+                    raise TypeError("All frames and masks must match mean_frame shape.")
+                resid = np.ma.masked_array(frame.astype(float) - mean_frame, bp.astype(bool))
+                sum_sq += resid.filled(0.0) ** 2
+                map_im += (~resid.mask).astype(int)
+
+        variance = np.divide(
+            sum_sq,
+            map_im - 1,
+            out=np.zeros_like(sum_sq, dtype=float),
+            where=map_im > 1
+        )
+        variance_bpmap = (map_im <= 1).astype(int)
+        return variance, variance_bpmap, map_im
+
 def mean_combine(dataset_or_image_list, bpmap_list, err=False):
     """
     Get mean frame and corresponding bad-pixel map from L2b data frames.  The
@@ -644,6 +710,7 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
                 raise ValueError('telem_rows cannot be in image area.')
             test_frame[telem_rows] = 0
         mean_frame, combined_bpmap, unmasked_num, _ = mean_combine(frames, bpmaps) 
+        variance_frame, variance_bpmap, variance_counts = variance_combine(frames, bpmaps, mean_frame)
         mean_err, _, _, _ = mean_combine(errs, bpmaps, err=True)
         if dataset[0].data is None:
             # equivalent to what is done in if statement above for datasets with data
@@ -694,7 +761,7 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
         mean_frames.append(mean_frame)
         total_errs.append(total_err)
         stat_errs.append(stat_std)
-        weights.append((unmasked_num)) # /len(datasets[i].frames))) #not normalized per sub-stack since different sub-stacks can have different number of frames
+        weights.append((unmasked_num)/variance_frame) # /len(datasets[i].frames))) #not normalized per sub-stack since different sub-stacks can have different number of frames
         mean_num_good_fr.append(mean_num)
         unreliable_pix_map += pixel_mask
         #unreliable_pix_masks.append(pixel_mask) for debugging
@@ -723,13 +790,14 @@ def calibrate_darks_lsq(dataset, detector_params, weighting=True, detector_regio
     fits.PrimaryHDU(mean_stack).writeto(mean_stack_filename, overwrite=True)
     fits.PrimaryHDU(EMgain_arr).writeto('EMgain_arr.fits', overwrite=True)
     fits.PrimaryHDU(exptime_arr).writeto('exptime_arr.fits', overwrite=True)
-    fits.PrimaryHDU(weights).writeto('weights.fits', overwrite=True)
     mean_err_stack = np.stack(total_errs)
     mean_stat_err_stack = np.stack(stat_errs)
     weights = np.stack(weights).astype(float)
     #much smaller than the weight due to 1 unmasked frame but not 0, to avoid singular matrix
     weights[np.where(weights==0)] = (1/len(dataset.frames))/100 #if normalized per sub-stack: (1/len(datasets[i].frames))/100 
-
+    # normalize (useful for parameter covariance analysis)
+    weights = weights/np.sum(weights, axis=0)
+    fits.PrimaryHDU(weights).writeto('weights.fits', overwrite=True)
     # uncomment for RAM check
     # import psutil
     # process = psutil.Process()
